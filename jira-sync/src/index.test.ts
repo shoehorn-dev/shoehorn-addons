@@ -119,9 +119,9 @@ describe('sync', () => {
     const tagsFor = (serviceId: string): string[] =>
       (upserts.find(op => (op.args as { serviceId: string }).serviceId === serviceId)!.args as { tags: string[] }).tags;
 
-    expect(tagsFor('jira-PROJ-200')).toContain('assignee:Smith John');
-    expect(tagsFor('jira-PROJ-201')).toContain('assignee:Doe Jane');
-    for (const tags of [tagsFor('jira-PROJ-200'), tagsFor('jira-PROJ-201')]) {
+    expect(tagsFor('jira-sync:proj-200')).toContain('assignee:Smith John');
+    expect(tagsFor('jira-sync:proj-201')).toContain('assignee:Doe Jane');
+    for (const tags of [tagsFor('jira-sync:proj-200'), tagsFor('jira-sync:proj-201')]) {
       for (const tag of tags) expect(tag).not.toContain(',');
     }
   });
@@ -211,7 +211,7 @@ describe('sync', () => {
     expect(result.synced).toBe(1);
     expect(result.total).toBe(2);
     const upsert = mock.entityOps.find(op => op.op === 'upsert')!;
-    expect((upsert.args as { serviceId: string }).serviceId).toBe('jira-PROJ-2');
+    expect((upsert.args as { serviceId: string }).serviceId).toBe('jira-sync:proj-2');
   });
 
   it('truncates an overlong ASCII description to 4096 bytes', () => {

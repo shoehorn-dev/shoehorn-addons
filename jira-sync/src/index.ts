@@ -206,7 +206,8 @@ export function sync(): { synced: number; total?: number; error?: string } {
       // Entity construction is inside the try so one malformed issue can't abort the rest of the loop.
       try {
         const entity: EntityUpsert = {
-          serviceId: 'jira-' + issue.key,
+          // Shoehorn 0.8.0: an addon's ids start with its slug and a colon, in lowercase.
+          serviceId: 'jira-sync:' + issue.key.toLowerCase(),
           name: truncateUtf8Bytes(issue.key + ': ' + (issue.fields.summary || 'Untitled'), 255),
           type: 'component',
           description: truncateUtf8Bytes(asText(issue.fields.description), 4096),
