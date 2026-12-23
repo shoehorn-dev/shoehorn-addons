@@ -19,7 +19,7 @@ npm run build
 shoehorn addon publish --dir .
 ```
 
-This uploads the `manifest.json`, `dist/addon.js` (backend), and `dist/frontend.js` (frontend) to the platform. Admins then configure secrets (API tokens, URLs) through the Admin UI at `/admin/addons/{slug}`.
+This uploads `manifest.json` and `dist/addon.js` (backend) to the platform. The SDK preview in Shoehorn 0.8.0 doesn't load addon UI, so `dist/frontend.js` stays behind; older versions still get it. Admins then configure secrets (API tokens, URLs) through the Admin UI at `/admin/addons/{slug}`.
 
 ### Required API key scopes
 

@@ -2,6 +2,8 @@
 
 Shoehorn addon that fetches Jira issues and displays them in a dashboard widget.
 
+> Shoehorn 0.8.0 (the SDK preview) doesn't load addon UI, so the widget doesn't show there. The sync and the routes work.
+
 **Tier**: scripted | **Runtime**: quickjs
 
 ## What it does
