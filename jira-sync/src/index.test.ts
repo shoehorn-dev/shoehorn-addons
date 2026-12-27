@@ -1,356 +1,1288 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { createMockCtx, type MockCtxResult } from '@shoehorn-dev/addon-sdk/testing';
-import type { AddonContext } from '@shoehorn-dev/addon-sdk/backend';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { createMockCtx, type MockCtxOptions, type MockCtxResult } from '@shoehorn-dev/addon-sdk/testing';
+import { ErrorCode, LIMITS, type AddonContext, type AddonEntityInput } from '@shoehorn-dev/addon-sdk/backend';
 import { handleRoute, sync } from './index.js';
+// The addon's own manifest. The mock takes the slug from it and applies its permissions, so a
+// request or an entity write the manifest doesn't allow fails here as it would in Shoehorn. It is
+// imported, not read from disk: this file is type-checked like the backend, without Node.
+import manifest from '../manifest.json';
 
-const JQL_URL = /\/rest\/api\/3\/search\/jql\?/;
+const configured = {
+  config: {
+    jira_base_url: 'https://acme.atlassian.net',
+    jira_project: 'PROJ',
+    jira_email: 'bot@acme.test',
+  },
+  secrets: { jira_api_token: 'token-123' },
+};
 
-function searchResponse(issues: unknown[], total = issues.length): {
-  status: number;
-  body: { issues: unknown[]; total: number; maxResults: number };
-  headers: Record<string, string>;
-} {
-  return { status: 200, body: { issues, total, maxResults: 50 }, headers: {} };
-}
+/** What a pass over that project reads: the site and the project, as the addon keeps it in the pass. */
+const SOURCE = 'https://acme.atlassian.net PROJ';
 
 let mock: MockCtxResult;
 
-function installCtx(options?: Parameters<typeof createMockCtx>[0]): MockCtxResult {
-  mock = createMockCtx(options);
+function installCtx(options: Omit<MockCtxOptions, 'manifest'> = configured): MockCtxResult {
+  mock = createMockCtx({ manifest, ...options });
   (globalThis as { ctx?: AddonContext }).ctx = mock.ctx;
   return mock;
 }
 
 beforeEach(() => {
-  installCtx({
-    config: {
-      jira_base_url: 'https://acme.atlassian.net',
-      jira_project: 'PROJ',
-      jira_email: 'bot@acme.test',
-    },
-    secrets: { jira_api_token: 'token-123' },
-  });
+  installCtx();
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   delete (globalThis as { ctx?: AddonContext }).ctx;
 });
 
-describe('sync', () => {
-  it('upserts one entity per issue and reports the synced count', () => {
-    mock.mockHttpResponse((m, u) => m === 'GET' && JQL_URL.test(u), searchResponse([
-      { key: 'PROJ-101', fields: { summary: 'Fix login timeout' } },
-      { key: 'PROJ-102', fields: { summary: 'Add dark mode support' } },
-    ]));
+// --- Jira, as the addon sees it ---
+
+type Issue = { key: string; fields: Record<string, unknown> };
+
+const issue = (key: string, fields: Record<string, unknown> = {}): Issue => ({ key, fields: { summary: `Summary of ${key}`, ...fields } });
+
+/** One page of Jira's enhanced search: no total, and a token while there is more. */
+function page(issues: Issue[], nextPageToken?: string): { status: number; body: unknown; headers: Record<string, string> } {
+  return { status: 200, body: nextPageToken === undefined ? { issues, isLast: true } : { issues, nextPageToken, isLast: false }, headers: {} };
+}
+
+const isSearch = (url: string): boolean => url.includes('/rest/api/3/search/jql?');
+// These tests are type-checked like the backend, without the DOM and Node, so they read a URL and
+// count bytes with what the sandbox has too.
+/** A query parameter of a URL, or null when it has none of that name. */
+const param = (url: string, name: string): string | null => {
+  const found = new RegExp('[?&]' + name + '=([^&#]*)').exec(url);
+  return found ? decodeURIComponent(found[1]!.replace(/\+/g, ' ')) : null;
+};
+/** How many bytes a text is as UTF-8. */
+const bytes = (s: string | undefined): number => encodeURIComponent(s ?? '').replace(/%[0-9A-F]{2}/g, 'x').length;
+/** The request for the issues the widget shows: the most recently updated ones. */
+const isRecent = (url: string): boolean => isSearch(url) && decodeURIComponent(url).includes('ORDER BY updated DESC');
+/** A page of the pass over the whole project. */
+const isPassPage = (url: string, token?: string): boolean =>
+  isSearch(url) &&
+  decodeURIComponent(url).includes('ORDER BY key ASC') &&
+  (token === undefined ? !url.includes('nextPageToken=') : param(url, 'nextPageToken') === token);
+
+/** Jira with these pages of the project, in order. The recent-issues request gets the first page. */
+function jiraHas(...pages: Issue[][]): void {
+  mock.mockHttpResponse((m, u) => m === 'GET' && isRecent(u), page(pages[0] ?? []));
+  pages.forEach((issues, i) => {
+    const token = i === 0 ? undefined : `token-${i}`;
+    const next = i === pages.length - 1 ? undefined : `token-${i + 1}`;
+    mock.mockHttpResponse((m, u) => m === 'GET' && isPassPage(u, token), page(issues, next));
+  });
+}
+
+/** How many issues a search request asks for. */
+const sizeOf = (url: string): number => Number(param(url, 'maxResults'));
+/** The time, in seconds, a request was given. */
+const timeouts = (): Array<number | undefined> => mock.httpRequests.map(r => r.options?.timeout);
+
+const written = (): AddonEntityInput[] =>
+  mock.entityOps.filter(op => op.op === 'upsertMany').flatMap(op => op.args as AddonEntityInput[]);
+const deleted = (): string[] => mock.entityOps.filter(op => op.op === 'delete').map(op => op.args as string);
+const passRequests = (): string[] => mock.httpRequests.map(r => r.url).filter(u => isPassPage(u) || u.includes('nextPageToken='));
+
+describe('sync: one pass', () => {
+  it('writes one entity for each issue, in one batch a page', () => {
+    jiraHas([issue('PROJ-101'), issue('PROJ-102')]);
 
     const result = sync();
 
-    expect(result).toEqual({ synced: 2, total: 2 });
-    expect(mock.entityOps.filter(op => op.op === 'upsert')).toHaveLength(2);
+    expect(result.success).toBe(true);
+    expect(result.itemsSynced).toBe(2);
+    expect(result.errors).toBeUndefined();
+    expect(mock.entityOps.filter(op => op.op === 'upsertMany')).toHaveLength(1);
+    expect(written().map(e => e.serviceId)).toEqual(['jira-sync:proj-101', 'jira-sync:proj-102']);
+    expect(written()[0]).toMatchObject({
+      name: 'PROJ-101: Summary of PROJ-101',
+      type: 'component',
+      links: [{ name: 'Jira', url: 'https://acme.atlassian.net/browse/PROJ-101', icon: 'Jira' }],
+    });
   });
 
-  it('reads the API token from ctx.secrets, not ctx.config', () => {
-    mock.mockHttpResponse((m, u) => m === 'GET' && JQL_URL.test(u), searchResponse([]));
+  it('asks for the project in a stable order, a batch at a time, with the fields it uses', () => {
+    jiraHas([]);
 
     sync();
 
-    const req = mock.httpRequests[0];
-    const expectedAuth = 'Basic ' + btoa('bot@acme.test:token-123');
-    expect(req.options?.headers?.Authorization).toBe(expectedAuth);
-  });
-
-  it('requests the configured project and includes description in the field list', () => {
-    mock.mockHttpResponse((m, u) => m === 'GET' && JQL_URL.test(u), searchResponse([]));
-
-    sync();
-
-    const url = mock.httpRequests[0].url;
-    expect(url).toContain(encodeURIComponent('project=PROJ ORDER BY updated DESC'));
+    const url = passRequests()[0]!;
+    expect(decodeURIComponent(url)).toContain('jql=project=PROJ ORDER BY key ASC');
+    expect(url).toContain(`maxResults=${LIMITS.entityBatch}`);
     expect(url).toContain('fields=summary,status,issuetype,priority,assignee,updated,description');
   });
 
-  it('builds the exact tag set for a fully-populated issue', () => {
-    mock.mockHttpResponse((m, u) => m === 'GET' && JQL_URL.test(u), searchResponse([
-      {
-        key: 'PROJ-7',
-        fields: {
-          summary: 'Fully populated',
-          issuetype: { name: 'Bug' },
-          priority: { name: 'High' },
-          status: { name: 'In Progress' },
-          assignee: { displayName: 'Jane Doe' },
-          updated: '2026-11-01T00:00:00Z',
-        },
-      },
-    ]));
+  it('reads the API token from ctx.secrets', () => {
+    jiraHas([]);
 
     sync();
 
-    const upsert = mock.entityOps.find(op => op.op === 'upsert')!;
-    const tags = (upsert.args as { tags: string[] }).tags;
-    expect(tags).toEqual([
-      'jira',
-      'proj',
-      'type:bug',
-      'priority:high',
-      'status:in progress',
-      'assignee:Jane Doe',
-      'updated:2026-11-01T00:00:00Z',
-    ]);
+    expect(mock.httpRequests[0]!.options?.headers?.Authorization).toBe('Basic ' + btoa('bot@acme.test:token-123'));
   });
 
-  it('strips a comma from an assignee display name so no tag reader splits it apart', () => {
-    // The platform has two readers that disagree on where tags split: one on
-    // ", " and one on a bare ",". No comma survives at all, from either input shape.
-    mock.mockHttpResponse((m, u) => m === 'GET' && JQL_URL.test(u), searchResponse([
-      {
-        key: 'PROJ-200',
-        fields: { summary: 'Investigate flaky test', assignee: { displayName: 'Smith, John' } },
-      },
-      {
-        key: 'PROJ-201',
-        fields: { summary: 'Another one', assignee: { displayName: 'Doe,Jane' } },
-      },
-    ]));
-
-    sync();
-
-    const upserts = mock.entityOps.filter(op => op.op === 'upsert');
-    const tagsFor = (serviceId: string): string[] =>
-      (upserts.find(op => (op.args as { serviceId: string }).serviceId === serviceId)!.args as { tags: string[] }).tags;
-
-    expect(tagsFor('jira-sync:proj-200')).toContain('assignee:Smith John');
-    expect(tagsFor('jira-sync:proj-201')).toContain('assignee:Doe Jane');
-    for (const tags of [tagsFor('jira-sync:proj-200'), tagsFor('jira-sync:proj-201')]) {
-      for (const tag of tags) expect(tag).not.toContain(',');
-    }
-  });
-
-  it('flattens an Atlassian Document Format description into plain text', () => {
-    mock.mockHttpResponse((m, u) => m === 'GET' && JQL_URL.test(u), searchResponse([
-      {
-        key: 'PROJ-300',
-        fields: {
-          summary: 'ADF description',
-          description: {
-            type: 'doc',
-            version: 1,
-            content: [
-              { type: 'paragraph', content: [{ type: 'text', text: 'Users report' }] },
-              { type: 'paragraph', content: [{ type: 'text', text: 'a timeout.' }] },
-            ],
-          },
-        },
-      },
-    ]));
+  it('follows the page tokens to the last page', () => {
+    jiraHas([issue('PROJ-1'), issue('PROJ-2')], [issue('PROJ-3')], [issue('PROJ-4')]);
 
     const result = sync();
 
-    expect(result.synced).toBe(1);
-    const upsert = mock.entityOps.find(op => op.op === 'upsert')!;
-    const description = (upsert.args as { description: string }).description;
-    expect(description).toContain('Users report');
-    expect(description).toContain('a timeout.');
+    expect(result.success).toBe(true);
+    expect(result.itemsSynced).toBe(4);
+    expect(passRequests()).toHaveLength(3);
+    expect(written().map(e => e.serviceId)).toEqual(['jira-sync:proj-1', 'jira-sync:proj-2', 'jira-sync:proj-3', 'jira-sync:proj-4']);
+    expect(result.message).toBe('Synced 4 issues.');
   });
 
-  it('reports an error and syncs nothing when jira_base_url is not configured', () => {
-    installCtx({ config: {} });
+  it('treats a page with no token as the last, whatever isLast says', () => {
+    mock.mockHttpResponse((m, u) => m === 'GET' && isRecent(u), page([]));
+    mock.mockHttpResponse((m, u) => m === 'GET' && isPassPage(u), { status: 200, body: { issues: [issue('PROJ-1')] }, headers: {} });
 
-    const result = sync();
-
-    expect(result.synced).toBe(0);
-    expect(result.error).toBeTruthy();
-    expect(mock.entityOps).toHaveLength(0);
+    expect(sync()).toMatchObject({ success: true, itemsSynced: 1, message: 'Synced 1 issue.' });
+    expect(passRequests()).toHaveLength(1);
   });
 
-  it('reports an error and syncs nothing when Jira returns a non-200 status', () => {
-    mock.mockHttpResponse((m, u) => m === 'GET' && JQL_URL.test(u), {
-      status: 401,
-      body: { errorMessages: ['Unauthorized'] },
-      headers: {},
+  it('stops at the page Jira calls the last, even with a token on it', () => {
+    mock.mockHttpResponse((m, u) => m === 'GET' && isRecent(u), page([]));
+    mock.mockHttpResponse((m, u) => m === 'GET' && isPassPage(u), {
+      status: 200, body: { issues: [issue('PROJ-1')], isLast: true, nextPageToken: 'left-over' }, headers: {},
     });
 
-    const result = sync();
-
-    expect(result).toEqual({ synced: 0, error: 'Jira API returned 401' });
-    expect(mock.entityOps).toHaveLength(0);
+    expect(sync()).toMatchObject({ success: true, itemsSynced: 1, message: 'Synced 1 issue.' });
+    expect(passRequests()).toHaveLength(1);
   });
 
-  it('reports an error without throwing when the HTTP request itself fails', () => {
-    mock.mockHttpError((m, u) => m === 'GET' && JQL_URL.test(u), new Error('request blocked by network policy'));
+  it('treats an empty token as none', () => {
+    mock.mockHttpResponse((m, u) => m === 'GET' && isRecent(u), page([]));
+    mock.mockHttpResponse((m, u) => m === 'GET' && isPassPage(u), {
+      status: 200, body: { issues: [issue('PROJ-1')], nextPageToken: '' }, headers: {},
+    });
+
+    expect(sync()).toMatchObject({ success: true, message: 'Synced 1 issue.' });
+    expect(passRequests()).toHaveLength(1);
+  });
+
+  it('leaves nothing in state once the pass is done, but the issues the widget shows', () => {
+    jiraHas([issue('PROJ-1')]);
+
+    sync();
+
+    expect(mock.ctx.state.get('pass')).toBeNull();
+    expect(mock.ctx.state.get('seen:0')).toBeNull();
+    expect(mock.ctx.state.get('recent')).not.toBeNull();
+  });
+});
+
+describe('sync: a pass that takes more than one run', () => {
+  // Jira takes its time: each page of the pass costs 11 seconds of the run's 30.
+  function slowJira(...pages: Issue[][]): void {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-26T10:00:00Z'));
+    mock.mockHttpResponse((m, u) => m === 'GET' && isRecent(u), page(pages[0] ?? []));
+    pages.forEach((issues, i) => {
+      const token = i === 0 ? undefined : `token-${i}`;
+      const next = i === pages.length - 1 ? undefined : `token-${i + 1}`;
+      mock.mockHttpResponse((m, u) => {
+        const mine = m === 'GET' && isPassPage(u, token);
+        if (mine) vi.advanceTimersByTime(11_000);
+        return mine;
+      }, page(issues, next));
+    });
+  }
+
+  it('stops with time to spare, says so, and goes on from there in the next run', () => {
+    slowJira([issue('PROJ-1')], [issue('PROJ-2')], [issue('PROJ-3')]);
+
+    const first = sync();
+
+    // Two thirds of LIMITS.syncSeconds: after two pages of 11 seconds there is no time for a third.
+    expect(first).toMatchObject({ success: true, itemsSynced: 2 });
+    expect(first.message).toBe('Synced 2 issues so far. The pass goes on in the next run.');
+    expect(mock.ctx.state.get('pass')).toMatchObject({ phase: 'fetch', token: 'token-2', synced: 2 });
+    expect(deleted()).toEqual([]);
+
+    const second = sync();
+
+    expect(second).toMatchObject({ success: true, itemsSynced: 1, message: 'Synced 3 issues.' });
+    expect(written().map(e => e.serviceId)).toEqual(['jira-sync:proj-1', 'jira-sync:proj-2', 'jira-sync:proj-3']);
+    expect(passRequests().filter(u => !u.includes('nextPageToken='))).toHaveLength(1);
+    expect(mock.ctx.state.get('pass')).toBeNull();
+  });
+
+  it("doesn't delete anything before the last page has been read", () => {
+    installCtx({ ...configured, entities: [{ serviceId: 'jira-sync:proj-9', name: 'PROJ-9: gone', type: 'component' }] });
+    slowJira([issue('PROJ-1')], [issue('PROJ-2')], [issue('PROJ-3')]);
+
+    sync();
+    expect(deleted()).toEqual([]);
+
+    sync();
+    expect(deleted()).toEqual(['jira-sync:proj-9']);
+  });
+
+  it('starts the pass over when Jira refuses the saved page token', () => {
+    installCtx({ ...configured, state: { pass: { phase: 'fetch', token: 'expired', size: 100, source: SOURCE, chunks: 1, synced: 100 }, 'seen:0': ['proj-1'] } });
+    mock.mockHttpResponse((m, u) => m === 'GET' && isRecent(u), page([]));
+    mock.mockHttpResponse((m, u) => m === 'GET' && isPassPage(u, 'expired'), { status: 400, body: { errorMessages: ['Invalid nextPageToken'] }, headers: {} });
 
     const result = sync();
 
-    expect(result.synced).toBe(0);
-    expect(result.error).toContain('request blocked by network policy');
+    expect(result.success).toBe(false);
+    expect(result.message).toBe('Jira refused the saved page position. The next run starts the pass over.');
+    expect(mock.ctx.state.get('pass')).toBeNull();
+    expect(mock.ctx.state.get('seen:0')).toBeNull();
+    expect(deleted()).toEqual([]);
   });
 
-  it('reports an error when the response body has no issues array', () => {
-    mock.mockHttpResponse((m, u) => m === 'GET' && JQL_URL.test(u), { status: 200, body: '<html>not json</html>', headers: {} });
-
-    const result = sync();
-
-    expect(result).toEqual({ synced: 0, error: 'Unexpected Jira response shape' });
-  });
-
-  it('continues past a single failed upsert and still counts the rest', () => {
-    mock.mockHttpResponse((m, u) => m === 'GET' && JQL_URL.test(u), searchResponse([
-      { key: 'PROJ-1', fields: { summary: 'One' } },
-      { key: 'PROJ-2', fields: { summary: 'Two' } },
-    ]));
-    const originalUpsert = mock.ctx.entities.upsert;
+  it('saves its place and stops when it is out of calls', () => {
+    jiraHas([issue('PROJ-1')], [issue('PROJ-2')]);
+    const upsertMany = mock.ctx.entities.upsertMany;
     let calls = 0;
-    mock.ctx.entities.upsert = (entity) => {
+    mock.ctx.entities.upsertMany = (entities) => {
       calls += 1;
-      if (calls === 1) throw new Error('simulated upsert failure');
-      return originalUpsert(entity);
+      if (calls === 2) throw Object.assign(new Error('rate limit reached: 1200 entity calls a minute'), { code: ErrorCode.RATE_LIMITED });
+      return upsertMany(entities);
     };
 
     const result = sync();
 
-    expect(result.synced).toBe(1);
-    expect(result.total).toBe(2);
-    const upsert = mock.entityOps.find(op => op.op === 'upsert')!;
-    expect((upsert.args as { serviceId: string }).serviceId).toBe('jira-sync:proj-2');
+    expect(result).toMatchObject({ success: true, itemsSynced: 1 });
+    expect(result.message).toBe('Synced 1 issue so far. The pass goes on in the next run.');
+    // The page that couldn't be written is read again: its token is the one saved.
+    expect(mock.ctx.state.get('pass')).toMatchObject({ phase: 'fetch', token: 'token-1', synced: 1 });
+  });
+});
+
+describe('sync: what Jira sends that is no issue', () => {
+  it('leaves out an issue without a key, says so, and writes the others', () => {
+    const keyless = { fields: { summary: 'No key on this one' } } as unknown as Issue;
+    const emptyKey = { key: '', fields: { summary: 'An empty key' } } as Issue;
+    jiraHas([issue('PROJ-1'), keyless, emptyKey, issue('PROJ-2')]);
+
+    const result = sync();
+
+    expect(result).toMatchObject({ success: true, itemsSynced: 2, message: 'Synced 2 issues.' });
+    expect(result.errors).toEqual(['An issue without a key was left out.', 'An issue without a key was left out.']);
+    expect(written().map(e => e.serviceId)).toEqual(['jira-sync:proj-1', 'jira-sync:proj-2']);
+  });
+});
+
+describe('sync: cleaning up', () => {
+  it('deletes its own entities whose issue is gone from Jira, and nobody else\'s', () => {
+    installCtx({
+      ...configured,
+      entities: [
+        { serviceId: 'jira-sync:proj-1', name: 'PROJ-1: still there', type: 'component' },
+        { serviceId: 'jira-sync:proj-7', name: 'PROJ-7: deleted in Jira', type: 'component' },
+        { serviceId: 'jira-sync:proj-8', name: 'PROJ-8: moved away', type: 'component' },
+        { serviceId: 'payments-api', name: 'Payments API', type: 'component' },
+        { serviceId: 'other-addon:proj-7', name: 'Another addon\'s', type: 'component' },
+      ],
+    });
+    jiraHas([issue('PROJ-1'), issue('PROJ-2')]);
+
+    const result = sync();
+
+    expect(deleted().sort()).toEqual(['jira-sync:proj-7', 'jira-sync:proj-8']);
+    expect(result).toMatchObject({ success: true, itemsSynced: 2 });
+    expect(result.message).toBe('Synced 2 issues and removed 2 that are no longer in Jira.');
   });
 
-  it('truncates an overlong ASCII description to 4096 bytes', () => {
-    const longDescription = 'x'.repeat(5000);
-    mock.mockHttpResponse((m, u) => m === 'GET' && JQL_URL.test(u), searchResponse([
-      { key: 'PROJ-301', fields: { summary: 'Long one', description: longDescription } },
-    ]));
+  it('finds its own entities past the first page of the catalog', () => {
+    const others = Array.from({ length: LIMITS.entityListMax + 20 }, (_, i) => ({
+      serviceId: `svc-${String(i).padStart(4, '0')}`, name: `A service ${String(i).padStart(4, '0')}`, type: 'component' as const,
+    }));
+    installCtx({ ...configured, entities: [...others, { serviceId: 'jira-sync:proj-9', name: 'PROJ-9: gone', type: 'component' }] });
+    jiraHas([issue('PROJ-1')]);
 
     sync();
 
-    const upsert = mock.entityOps.find(op => op.op === 'upsert')!;
-    const description = (upsert.args as { description: string }).description;
-    expect(description.length).toBe(4096);
+    expect(deleted()).toEqual(['jira-sync:proj-9']);
+    expect(mock.entityOps.filter(op => op.op === 'list').length).toBeGreaterThan(1);
   });
 
-  it('truncates a non-ASCII description by UTF-8 bytes, not characters', () => {
-    // Each 'ä' is 2 bytes in UTF-8; 4000 of them is 8000 bytes, double the 4096 limit.
-    const longDescription = 'ä'.repeat(4000);
-    mock.mockHttpResponse((m, u) => m === 'GET' && JQL_URL.test(u), searchResponse([
-      { key: 'PROJ-302', fields: { summary: 'Non-ASCII', description: longDescription } },
-    ]));
+  it('remembers every issue of a long pass, in more than one state key', () => {
+    const first = Array.from({ length: LIMITS.entityBatch }, (_, i) => issue(`PROJ-${i + 1}`));
+    const many = Array.from({ length: 21 }, (_, p) => (p === 0 ? first : Array.from({ length: LIMITS.entityBatch }, (_, i) => issue(`PROJ-${p * LIMITS.entityBatch + i + 1}`))));
+    installCtx({ ...configured, entities: [{ serviceId: 'jira-sync:proj-1', name: 'PROJ-1: from an earlier pass', type: 'component' }] });
+    jiraHas(...many);
+
+    const result = sync();
+
+    // 2,100 issues: more than one chunk of seen keys, and the first one is still known at the end.
+    expect(result).toMatchObject({ success: true, itemsSynced: 2100, message: 'Synced 2100 issues.' });
+    expect(deleted()).toEqual([]);
+    expect(mock.stateOps.some(op => op.op === 'set' && op.key === 'seen:1')).toBe(true);
+    expect(mock.ctx.state.get('seen:1')).toBeNull();
+    // A key that is full is left as it is and the next one starts empty: 2,000 keys and then 100.
+    // A second key that also held the first one's would outgrow what a state value may hold.
+    const sizes = (key: string): number[] =>
+      mock.stateOps.filter(op => op.op === 'set' && op.key === key).map(op => (op.value as string[]).length);
+    expect(Math.max(...sizes('seen:0'))).toBe(2000);
+    expect(sizes('seen:1')).toEqual([100]);
+    expect(mock.stateOps.some(op => op.op === 'set' && op.key === 'seen:2')).toBe(false);
+  });
+
+  it("doesn't mind an entity that someone else deleted first", () => {
+    installCtx({ ...configured, entities: [
+      { serviceId: 'jira-sync:proj-7', name: 'PROJ-7: gone', type: 'component' },
+      { serviceId: 'jira-sync:proj-8', name: 'PROJ-8: gone too', type: 'component' },
+    ] });
+    jiraHas([issue('PROJ-1')]);
+    const remove = mock.ctx.entities.delete;
+    mock.ctx.entities.delete = (id) => {
+      if (id === 'jira-sync:proj-7') throw Object.assign(new Error('delete entity failed: entity not found'), { code: ErrorCode.NOT_FOUND });
+      return remove(id);
+    };
+
+    expect(sync()).toMatchObject({ success: true, message: 'Synced 1 issue and removed 2 that are no longer in Jira.' });
+    expect(deleted()).toEqual(['jira-sync:proj-8']);
+  });
+
+  // --- A catalog one run can't get through ---
+
+  /** A catalog of 450 other components and five of this addon's whose issues are gone, one on each page. */
+  function largeCatalog(): { serviceId: string; name: string; type: 'component' }[] {
+    const others = Array.from({ length: 450 }, (_, i) => ({
+      serviceId: `svc-${String(i).padStart(4, '0')}`, name: `A service ${String(i).padStart(4, '0')}`, type: 'component' as const,
+    }));
+    // The list is in the order of the names: these sort right after services 50, 150, 250, 350 and 449.
+    const gone = [50, 150, 250, 350, 449].map((after, i) => ({
+      serviceId: `jira-sync:proj-90${i + 1}`, name: `A service ${String(after).padStart(4, '0')} gone`, type: 'component' as const,
+    }));
+    return [...others, ...gone];
+  }
+  /** Makes every listing of the catalog take this long, as a large one does. */
+  function listingTakes(ms: number): void {
+    const list = mock.ctx.entities.list.bind(mock.ctx.entities);
+    mock.ctx.entities.list = filter => {
+      const page = list(filter);
+      vi.advanceTimersByTime(ms);
+      return page;
+    };
+  }
+  const listedAt = (): number[] => mock.entityOps.filter(op => op.op === 'list').map(op => (op.args as { offset?: number }).offset ?? 0);
+
+  it('goes on with the cleaning where the last run stopped, and gets through a catalog one run cannot', () => {
+    installCtx({ ...configured, entities: largeCatalog() });
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-26T10:00:00Z'));
+    jiraHas([issue('PROJ-1')]);
+    listingTakes(8_000); // a run lists three pages before its time for new work is up
+
+    const first = sync();
+
+    expect(first).toMatchObject({ success: true, itemsSynced: 1 });
+    expect(first.message).toBe('Synced 1 issue. Removing the issues that are gone from Jira goes on in the next run.');
+    // Each page is cleaned before the next is listed, and a delete moves the rest of the list up
+    // by one: the next page starts that much earlier. The third page was listed when the time
+    // ran out, so nothing of it is deleted and the next run lists it again.
+    expect(listedAt()).toEqual([0, 99, 198]);
+    expect(deleted()).toEqual(['jira-sync:proj-901', 'jira-sync:proj-902']);
+    expect(mock.ctx.state.get('pass')).toMatchObject({ phase: 'clean', cleanAt: 198, removed: 2 });
+
+    vi.setSystemTime(new Date('2026-12-26T10:05:00Z'));
+    const second = sync();
+
+    // It goes on at the third page. Starting at the first page again, it would stop at the third
+    // every run and never finish, and the addon would never ask Jira for anything again.
+    expect(listedAt().slice(3)).toEqual([198, 297, 396]);
+    expect(deleted().slice(2)).toEqual(['jira-sync:proj-903', 'jira-sync:proj-904']);
+    expect(second.message).toBe('Synced 1 issue. Removing the issues that are gone from Jira goes on in the next run.');
+    expect(mock.ctx.state.get('pass')).toMatchObject({ phase: 'clean', cleanAt: 396, removed: 4 });
+
+    vi.setSystemTime(new Date('2026-12-26T10:10:00Z'));
+    const third = sync();
+
+    expect(listedAt().slice(6)).toEqual([396]);
+    expect(deleted().slice(4)).toEqual(['jira-sync:proj-905']);
+    expect(third).toMatchObject({ success: true, itemsSynced: 0, message: 'Synced 1 issue and removed 5 that are no longer in Jira.' });
+    expect(mock.ctx.state.get('pass')).toBeNull();
+    expect(passRequests(), 'the cleaning asks Jira for nothing').toHaveLength(1);
+
+    // The pass is over: the next run reads Jira again.
+    vi.setSystemTime(new Date('2026-12-26T10:15:00Z'));
+    sync();
+    expect(passRequests()).toHaveLength(2);
+  });
+
+  it('keeps its place when the time runs out in the middle of a page', () => {
+    installCtx({ ...configured, entities: [
+      { serviceId: 'jira-sync:proj-7', name: 'PROJ-7: gone', type: 'component' },
+      { serviceId: 'jira-sync:proj-8', name: 'PROJ-8: gone', type: 'component' },
+      { serviceId: 'jira-sync:proj-9', name: 'PROJ-9: gone', type: 'component' },
+      { serviceId: 'payments-api', name: 'Payments API', type: 'component' },
+    ] });
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-26T10:00:00Z'));
+    jiraHas([issue('PROJ-1')]);
+    const remove = mock.ctx.entities.delete.bind(mock.ctx.entities);
+    mock.ctx.entities.delete = id => {
+      const answer = remove(id);
+      vi.advanceTimersByTime(11_000); // two deletes fit
+      return answer;
+    };
+
+    const first = sync();
+
+    expect(first.message).toBe('Synced 1 issue. Removing the issues that are gone from Jira goes on in the next run.');
+    expect(deleted()).toEqual(['jira-sync:proj-7', 'jira-sync:proj-8']);
+    // The page is listed again next run: what was deleted from it is gone, and the rest is still there.
+    expect(mock.ctx.state.get('pass')).toMatchObject({ phase: 'clean', cleanAt: 0, removed: 2 });
+
+    vi.setSystemTime(new Date('2026-12-26T10:05:00Z'));
+    expect(sync()).toMatchObject({ success: true, message: 'Synced 1 issue and removed 3 that are no longer in Jira.' });
+    expect(deleted()).toEqual(['jira-sync:proj-7', 'jira-sync:proj-8', 'jira-sync:proj-9']);
+  });
+
+  it('keeps its place when it is out of calls for this run', () => {
+    installCtx({ ...configured, entities: largeCatalog() });
+    jiraHas([issue('PROJ-1')]);
+    const list = mock.ctx.entities.list.bind(mock.ctx.entities);
+    let calls = 0;
+    mock.ctx.entities.list = filter => {
+      calls += 1;
+      if (calls === 3) throw Object.assign(new Error('ctx.entities: the next call is after the run ends'), { code: ErrorCode.RATE_LIMITED });
+      return list(filter);
+    };
+
+    const first = sync();
+
+    expect(first).toMatchObject({ success: true, message: 'Synced 1 issue. Removing the issues that are gone from Jira goes on in the next run.' });
+    expect(mock.ctx.state.get('pass')).toMatchObject({ phase: 'clean', cleanAt: 198, removed: 2 });
+
+    expect(sync()).toMatchObject({ success: true, message: 'Synced 1 issue and removed 5 that are no longer in Jira.' });
+    expect(deleted()).toHaveLength(5);
+  });
+
+  /** Three of this addon's entities whose issues are gone, and one that isn't the addon's. */
+  const threeGone = [
+    { serviceId: 'jira-sync:proj-7', name: 'PROJ-7: gone', type: 'component' as const },
+    { serviceId: 'jira-sync:proj-8', name: 'PROJ-8: gone', type: 'component' as const },
+    { serviceId: 'jira-sync:proj-9', name: 'PROJ-9: gone', type: 'component' as const },
+    { serviceId: 'payments-api', name: 'Payments API', type: 'component' as const },
+  ];
+  /** Makes the second delete of a test fail with this code, once. */
+  function secondDeleteFails(code: string, message: string): void {
+    const remove = mock.ctx.entities.delete.bind(mock.ctx.entities);
+    let calls = 0;
+    mock.ctx.entities.delete = id => {
+      calls += 1;
+      if (calls === 2) throw Object.assign(new Error(message), { code });
+      return remove(id);
+    };
+  }
+
+  it('keeps its place when it is out of calls in the middle of deleting, and counts nothing twice', () => {
+    installCtx({ ...configured, entities: threeGone });
+    jiraHas([issue('PROJ-1')]);
+    secondDeleteFails(ErrorCode.RATE_LIMITED, 'ctx.entities: the next call is after the run ends');
+
+    const first = sync();
+
+    // The entity whose delete was refused is not removed, and isn't counted as removed.
+    expect(first).toMatchObject({ success: true, message: 'Synced 1 issue. Removing the issues that are gone from Jira goes on in the next run.' });
+    expect(mock.ctx.entities.get('jira-sync:proj-8').entity).not.toBeNull();
+    expect(mock.ctx.state.get('pass')).toMatchObject({ phase: 'clean', cleanAt: 0, removed: 1 });
+
+    expect(sync()).toMatchObject({ success: true, message: 'Synced 1 issue and removed 3 that are no longer in Jira.' });
+    // What is left: the issue Jira still has, and what was never the addon's.
+    expect(mock.ctx.entities.list({ limit: 100 }).entities.map(e => e.serviceId).sort()).toEqual(['jira-sync:proj-1', 'payments-api']);
+  });
+
+  it('reports a delete that Shoehorn failed, keeps its place, and counts what it removed once', () => {
+    installCtx({ ...configured, entities: threeGone });
+    jiraHas([issue('PROJ-1')]);
+    secondDeleteFails(ErrorCode.INTERNAL, 'delete entity failed');
+
+    const first = sync();
+
+    // It is Shoehorn's failure: reported, and never thrown as a crash of the addon.
+    expect(first).toMatchObject({ success: false, message: 'Shoehorn failed during the sync: delete entity failed. The next run tries again.' });
+    expect(mock.ctx.entities.get('jira-sync:proj-8').entity).not.toBeNull();
+    expect(mock.ctx.state.get('pass')).toMatchObject({ phase: 'clean', cleanAt: 0, removed: 1 });
+
+    expect(sync()).toMatchObject({ success: true, message: 'Synced 1 issue and removed 3 that are no longer in Jira.' });
+    expect(deleted().filter(id => id === 'jira-sync:proj-7')).toHaveLength(1);
+  });
+
+  it('reports the failure that stopped the cleaning when the place cannot be saved either', () => {
+    installCtx({ ...configured, entities: threeGone });
+    jiraHas([issue('PROJ-1')]);
+    secondDeleteFails(ErrorCode.INTERNAL, 'delete entity failed');
+    const set = mock.ctx.state.set.bind(mock.ctx.state);
+    let cleaning = false;
+    mock.ctx.state.set = (key, value) => {
+      if (cleaning && key === 'pass') throw Object.assign(new Error('state write failed'), { code: ErrorCode.INTERNAL });
+      set(key, value);
+    };
+    const list = mock.ctx.entities.list.bind(mock.ctx.entities);
+    mock.ctx.entities.list = filter => {
+      cleaning = true;
+      return list(filter);
+    };
+
+    expect(sync()).toMatchObject({ success: false, message: 'Shoehorn failed during the sync: delete entity failed. The next run tries again.' });
+  });
+
+  it('stops cleaning when its time is up, and cleans in the next run', () => {
+    installCtx({ ...configured, entities: [{ serviceId: 'jira-sync:proj-9', name: 'PROJ-9: gone', type: 'component' }] });
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-26T10:00:00Z'));
+    mock.mockHttpResponse((m, u) => m === 'GET' && isRecent(u), page([]));
+    mock.mockHttpResponse((m, u) => {
+      const mine = m === 'GET' && isPassPage(u);
+      if (mine) vi.advanceTimersByTime(25_000); // the one page took most of the run
+      return mine;
+    }, page([issue('PROJ-1')]));
+
+    const first = sync();
+
+    expect(first).toMatchObject({ success: true, itemsSynced: 1 });
+    expect(first.message).toBe('Synced 1 issue. Removing the issues that are gone from Jira goes on in the next run.');
+    expect(deleted()).toEqual([]);
+    expect(mock.entityOps.filter(op => op.op === 'list'), "with no time left it doesn't start on the catalog").toEqual([]);
+    expect(mock.ctx.state.get('pass')).toMatchObject({ phase: 'clean' });
+
+    const second = sync();
+
+    expect(second).toMatchObject({ success: true, itemsSynced: 0, message: 'Synced 1 issue and removed 1 that is no longer in Jira.' });
+    expect(deleted()).toEqual(['jira-sync:proj-9']);
+    expect(passRequests()).toHaveLength(1);
+  });
+
+  it('removes everything it wrote when the project has no issues left', () => {
+    installCtx({ ...configured, entities: [{ serviceId: 'jira-sync:proj-1', name: 'PROJ-1: was here', type: 'component' }] });
+    jiraHas([]);
+
+    expect(sync()).toMatchObject({ success: true, itemsSynced: 0, message: 'Synced 0 issues and removed 1 that is no longer in Jira.' });
+    expect(deleted()).toEqual(['jira-sync:proj-1']);
+  });
+});
+
+describe('sync: a run that stops in the wrong place', () => {
+  const five = [issue('PROJ-1'), issue('PROJ-2'), issue('PROJ-3'), issue('PROJ-4'), issue('PROJ-5')];
+  const ids = ['jira-sync:proj-1', 'jira-sync:proj-2', 'jira-sync:proj-3', 'jira-sync:proj-4', 'jira-sync:proj-5'];
+  const inCatalog = (): string[] => mock.ctx.entities.list({ limit: 100 }).entities.map(e => e.serviceId).sort();
+
+  // The end of a pass is several state calls, and a run can stop between any two of them: the time
+  // limit, a restart, a reload. Whatever is left must never read as "Jira has none of these".
+  it.each([
+    ['marking the pass done', (op: string, key: string, value?: unknown) => op === 'set' && key === 'pass' && (value as { phase?: string }).phase === 'done'],
+    ['dropping what it saw', (op: string, key: string) => op === 'delete' && key === 'seen:0'],
+    ['dropping the pass', (op: string, key: string) => op === 'delete' && key === 'pass'],
+  ])('keeps every entity when the run stops while %s', (_where, isTheCall) => {
+    jiraHas(five);
+    const { set, delete: remove } = mock.ctx.state;
+    let stopped = false;
+    const stopOnce = (op: string, key: string, value?: unknown): void => {
+      if (!stopped && isTheCall(op, key, value)) {
+        stopped = true;
+        throw new Error('the run ended here');
+      }
+    };
+    mock.ctx.state.set = (key, value) => { stopOnce('set', key, value); set(key, value); };
+    mock.ctx.state.delete = (key) => { stopOnce('delete', key); remove(key); };
+
+    expect(() => sync()).toThrow('the run ended here');
+    expect(inCatalog()).toEqual(ids);
+
+    const next = sync();
+
+    expect(next.success).toBe(true);
+    expect(deleted()).toEqual([]);
+    expect(inCatalog()).toEqual(ids);
+
+    // And the pass after that is an ordinary one, with nothing left over in state.
+    expect(sync()).toMatchObject({ success: true, message: 'Synced 5 issues.' });
+    expect(deleted()).toEqual([]);
+    expect(mock.ctx.state.get('pass')).toBeNull();
+    expect(mock.ctx.state.get('seen:0')).toBeNull();
+  });
+
+  it('deletes nothing on the word of a pass that lost what it saw, and starts over', () => {
+    installCtx({
+      ...configured,
+      entities: [{ serviceId: 'jira-sync:proj-1', name: 'PROJ-1: still in Jira', type: 'component' }],
+      state: { pass: { phase: 'clean', size: 100, source: SOURCE, chunks: 1, synced: 1 } },
+    });
+    jiraHas([issue('PROJ-1')]);
+
+    expect(sync()).toEqual({
+      success: false,
+      itemsSynced: 0,
+      message: 'Part of what this pass had seen is missing, so nothing was removed. The next run starts the pass over.',
+    });
+    expect(deleted()).toEqual([]);
+    expect(mock.ctx.state.get('pass')).toBeNull();
+
+    expect(sync()).toMatchObject({ success: true, message: 'Synced 1 issue.' });
+    expect(deleted()).toEqual([]);
+  });
+
+  it('notices what is missing while it is still reading pages, too', () => {
+    installCtx({
+      ...configured,
+      entities: [{ serviceId: 'jira-sync:proj-1', name: 'PROJ-1: on a page read earlier', type: 'component' }],
+      state: { pass: { phase: 'fetch', token: 'token-1', size: 100, source: SOURCE, chunks: 1, synced: 1 } },
+    });
+    jiraHas([issue('PROJ-1')], [issue('PROJ-2')]);
+
+    const result = sync();
+
+    expect(result.success).toBe(false);
+    expect(result.message).toContain('The next run starts the pass over.');
+    expect(deleted()).toEqual([]);
+    expect(mock.ctx.state.get('pass')).toBeNull();
+    expect(mock.ctx.state.get('seen:0')).toBeNull();
+  });
+
+  // A pass belongs to the site and the project it reads. With other settings its page token and
+  // what it has seen say nothing, whatever Jira makes of the token.
+  it.each([
+    ['the project', { jira_project: 'OTHER' }, 'OTHER'],
+    ['the site', { jira_base_url: 'https://other.atlassian.net' }, 'PROJ'],
+  ])('starts the pass over when %s changed in the middle of one', (_what, changed, project) => {
+    installCtx({
+      ...configured,
+      config: { ...configured.config, ...changed },
+      entities: [{ serviceId: 'jira-sync:proj-1', name: 'PROJ-1: from the settings before', type: 'component' }],
+      state: { pass: { phase: 'fetch', token: 'token-1', size: 100, source: SOURCE, chunks: 3, synced: 4001 }, 'seen:0': ['proj-1'], 'seen:1': ['proj-2001'], 'seen:2': ['proj-4001'] },
+    });
+    mock.mockHttpResponse((m, u) => m === 'GET' && isRecent(u), page([]));
+    mock.mockHttpResponse((m, u) => m === 'GET' && isPassPage(u), page([issue(`${project}-7`)]));
+
+    const result = sync();
+
+    expect(result).toMatchObject({ success: true, itemsSynced: 1, message: 'Synced 1 issue and removed 1 that is no longer in Jira.' });
+    expect(passRequests(), 'one page, asked for from the start').toHaveLength(1);
+    expect(passRequests()[0]).not.toContain('nextPageToken=');
+    expect(deleted()).toEqual(['jira-sync:proj-1']);
+    expect(written().map(e => e.serviceId)).toEqual([`jira-sync:${project.toLowerCase()}-7`]);
+    expect(mock.ctx.state.get('seen:2'), 'what the old pass saw is dropped, past what the new one reaches').toBeNull();
+  });
+
+  it('starts over, too, when the settings changed while it was cleaning up', () => {
+    installCtx({
+      ...configured,
+      config: { ...configured.config, jira_project: 'OTHER' },
+      entities: [{ serviceId: 'jira-sync:proj-1', name: 'PROJ-1: from the project before', type: 'component' }],
+      state: { pass: { phase: 'clean', size: 100, source: SOURCE, chunks: 1, synced: 1 }, 'seen:0': ['proj-1'] },
+    });
+    mock.mockHttpResponse((m, u) => m === 'GET' && isRecent(u), page([]));
+    mock.mockHttpResponse((m, u) => m === 'GET' && isPassPage(u), page([issue('OTHER-7')]));
+
+    expect(sync()).toMatchObject({ success: true, message: 'Synced 1 issue and removed 1 that is no longer in Jira.' });
+    expect(written().map(e => e.serviceId)).toEqual(['jira-sync:other-7']);
+  });
+
+  it('finishes dropping a pass that was done when its run stopped', () => {
+    // The pass that stopped was a long one. The project is small now, so the next pass alone
+    // would never reach its later keys.
+    installCtx({
+      ...configured,
+      state: { pass: { phase: 'done', size: 100, source: SOURCE, chunks: 3, synced: 5000 }, 'seen:1': ['proj-2001'], 'seen:2': ['proj-4001'] },
+    });
+    jiraHas([issue('PROJ-1')]);
+
+    expect(sync()).toMatchObject({ success: true, message: 'Synced 1 issue.' });
+    expect(deleted()).toEqual([]);
+    expect(['pass', 'seen:0', 'seen:1', 'seen:2'].map(key => mock.ctx.state.get(key))).toEqual([null, null, null, null]);
+    expect(mock.stateOps.filter(op => op.op === 'delete' && op.key === 'seen:2')).toHaveLength(1);
+  });
+
+  it('drops the keys of a page it had saved when the run stopped before the pass was', () => {
+    // Two full chunks are behind it, and the page under way started a third that the pass doesn't count yet.
+    installCtx({
+      ...configured,
+      state: { pass: { phase: 'fetch', token: 'expired', size: 100, source: SOURCE, chunks: 2, synced: 4000 }, 'seen:0': ['proj-1'], 'seen:1': ['proj-2'], 'seen:2': ['proj-3'] },
+    });
+    mock.mockHttpResponse((m, u) => m === 'GET' && isPassPage(u, 'expired'), { status: 400, body: { errorMessages: ['Invalid nextPageToken'] }, headers: {} });
 
     sync();
 
-    const upsert = mock.entityOps.find(op => op.op === 'upsert')!;
-    const description = (upsert.args as { description: string }).description;
-    expect(new TextEncoder().encode(description).length).toBeLessThanOrEqual(4096);
+    expect(['seen:0', 'seen:1', 'seen:2'].map(key => mock.ctx.state.get(key))).toEqual([null, null, null]);
+  });
+});
+
+describe('sync: a page that fails', () => {
+  /** What Shoehorn throws for an answer over LIMITS.httpResponseBytes. */
+  const tooLarge = (): Error =>
+    Object.assign(new Error(`response body size ${LIMITS.httpResponseBytes + 1} exceeds maximum ${LIMITS.httpResponseBytes} bytes`), {
+      code: ErrorCode.RESPONSE_TOO_LARGE,
+    });
+
+  /** Jira's pages for a project of 150 issues, whatever size is asked for. A page of more than `most` issues is too large to read. */
+  function jiraIsTooLargeOver(most: number): void {
+    const all = Array.from({ length: 150 }, (_, i) => issue(`PROJ-${i + 1}`));
+    mock.mockHttpResponse((m, u) => m === 'GET' && isRecent(u), page([]));
+    mock.mockHttpError((m, u) => m === 'GET' && isSearch(u) && !isRecent(u) && sizeOf(u) > most, tooLarge());
+    for (let from = 0; from < all.length; from += 1) {
+      for (const size of [100, 64, 50, 32, 25, 16, 13, 8, 7, 4, 2, 1]) {
+        const to = Math.min(from + size, all.length);
+        mock.mockHttpResponse(
+          (m, u) => m === 'GET' && isPassPage(u, from === 0 ? undefined : `at-${from}`) && sizeOf(u) === size,
+          page(all.slice(from, to), to === all.length ? undefined : `at-${to}`),
+        );
+      }
+    }
+  }
+  const passSizes = (): number[] => mock.httpRequests.map(r => r.url).filter(u => isSearch(u) && !isRecent(u)).map(sizeOf);
+
+  it('asks again for half as many issues, in the same run, and gets past the page', () => {
+    // 100 issues are over LIMITS.httpResponseBytes, 50 fit.
+    jiraIsTooLargeOver(50);
+
+    const result = sync();
+
+    expect(result).toMatchObject({ success: true, itemsSynced: 150, message: 'Synced 150 issues.' });
+    expect(result.errors).toBeUndefined();
+    // 100 is too large, 50 works and the size doubles, 100 is too large again, and so on to the end.
+    expect(passSizes()).toEqual([100, 50, 100, 50, 100, 50]);
+    expect(new Set(written().map(e => e.serviceId)).size).toBe(150);
   });
 
-  it('truncates an overlong name by UTF-8 bytes to stay within the platform limit', () => {
-    const longSummary = 'x'.repeat(250); // "PROJ-2: " + 250 chars = 258 bytes, over the 255 limit
-    mock.mockHttpResponse((m, u) => m === 'GET' && JQL_URL.test(u), searchResponse([
-      { key: 'PROJ-2', fields: { summary: longSummary } },
-    ]));
+  it('gets past a page whose answer is over the size limit', () => {
+    // 100 issues with 11 KB of description each are more than LIMITS.httpResponseBytes. 50 fit.
+    const big = Array.from({ length: 100 }, (_, i) => issue(`PROJ-${i + 1}`, { description: 'x'.repeat(11_000) }));
+    mock.mockHttpResponse((m, u) => m === 'GET' && isRecent(u), page([]));
+    mock.mockHttpResponse((m, u) => m === 'GET' && isPassPage(u) && sizeOf(u) === 100, page(big));
+    mock.mockHttpResponse((m, u) => m === 'GET' && isPassPage(u) && sizeOf(u) === 50, page(big.slice(0, 50), 'at-50'));
+    mock.mockHttpResponse((m, u) => m === 'GET' && isPassPage(u, 'at-50'), page(big.slice(50)));
+
+    expect(sync()).toMatchObject({ success: true, itemsSynced: 100, message: 'Synced 100 issues.' });
+    expect(passSizes()).toEqual([100, 50, 100]);
+  });
+
+  it('keeps the smaller size in the pass, and reports the failure when one issue is still too much', () => {
+    jiraIsTooLargeOver(0);
+
+    const result = sync();
+
+    expect(result).toEqual({
+      success: false,
+      itemsSynced: 0,
+      message: `Jira's answer was too large to read: response body size ${LIMITS.httpResponseBytes + 1} exceeds maximum ${LIMITS.httpResponseBytes} bytes`,
+    });
+    expect(passSizes()).toEqual([100, 50, 25, 13, 7, 4, 2, 1]);
+    expect(mock.ctx.state.get('pass')).toMatchObject({ phase: 'fetch', size: 1, synced: 0 });
+    expect(deleted()).toEqual([]);
+
+    // The next run starts where this one stopped: one request, for one issue.
+    sync();
+    expect(passSizes().slice(8)).toEqual([1]);
+  });
+
+  it('grows back to full pages once the pages fit again', () => {
+    installCtx({ ...configured, state: { pass: { phase: 'fetch', size: 1, source: SOURCE, chunks: 0, synced: 0 } } });
+    jiraIsTooLargeOver(100);
+
+    expect(sync()).toMatchObject({ success: true, message: 'Synced 150 issues.' });
+    expect(passSizes()).toEqual([1, 2, 4, 8, 16, 32, 64, 100]);
+  });
+
+  it("doesn't ask again once the run's time for new work is up, but still asks for less next time", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-26T10:00:00Z'));
+    mock.mockHttpResponse((m, u) => m === 'GET' && isRecent(u), page([]));
+    mock.mockHttpError((m, u) => {
+      const mine = m === 'GET' && isPassPage(u);
+      if (mine) vi.advanceTimersByTime(21_000); // the answer came after most of the run
+      return mine;
+    }, tooLarge());
+
+    expect(sync()).toMatchObject({ success: false, message: expect.stringContaining("Jira's answer was too large to read") });
+    expect(passSizes()).toEqual([100]);
+    expect(mock.ctx.state.get('pass')).toMatchObject({ phase: 'fetch', size: 50 });
+  });
+
+  // A request that fails on the way says nothing about the size of the page. Halving on it sent a
+  // Jira that was down up to seven more requests, and left a page size of 1 to grow back from.
+  it.each(['connection', 'timeout', 'dns'] as const)('asks once, and for no less, when the request fails on the way: %s', kind => {
+    mock.mockHttpResponse((m, u) => m === 'GET' && isRecent(u), page([]));
+    mock.mockHttpFailure((m, u) => m === 'GET' && isPassPage(u), kind);
+
+    const result = sync();
+
+    expect(result).toMatchObject({ success: false, message: expect.stringContaining('The request to Jira failed: ') });
+    expect(passSizes()).toEqual([100]);
+    expect(deleted()).toEqual([]);
+
+    // The next run asks for a full page again.
+    sync();
+    expect(passSizes()).toEqual([100, 100]);
+  });
+
+  it('keeps the size a too-large page left when a later request fails on the way', () => {
+    installCtx({ ...configured, state: { pass: { phase: 'fetch', size: 25, source: SOURCE, chunks: 0, synced: 0 } } });
+    mock.mockHttpResponse((m, u) => m === 'GET' && isRecent(u), page([]));
+    mock.mockHttpFailure((m, u) => m === 'GET' && isSearch(u) && !isRecent(u), 'connection');
+
+    expect(sync()).toMatchObject({ success: false });
+    expect(passSizes()).toEqual([25]);
+    expect(mock.ctx.state.get('pass')).toMatchObject({ phase: 'fetch', size: 25 });
+  });
+
+  it('pauses, and asks for no less, when the request is out of calls for this run', () => {
+    mock.mockHttpResponse((m, u) => m === 'GET' && isRecent(u), page([]));
+    mock.mockHttpError(
+      (m, u) => m === 'GET' && isPassPage(u),
+      Object.assign(new Error('rate limit reached: 60 requests a minute'), { code: ErrorCode.RATE_LIMITED }),
+    );
+
+    expect(sync()).toMatchObject({ success: true, message: 'Synced 0 issues so far. The pass goes on in the next run.' });
+    expect(passSizes()).toEqual([100]);
+  });
+
+  it('leaves the page size alone for a failure that a smaller page would not help', () => {
+    mock.mockHttpResponse((m, u) => m === 'GET' && isRecent(u), page([]));
+    mock.mockHttpResponse((m, u) => m === 'GET' && isPassPage(u), { status: 503, body: {}, headers: {} });
+
+    expect(sync()).toEqual({ success: false, itemsSynced: 0, message: 'Jira answered 503.' });
+    expect(passSizes()).toEqual([100]);
+    expect(mock.ctx.state.get('pass')).toBeNull();
+  });
+
+  it('gives a request no more time than the run has left', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-26T10:00:00Z'));
+    mock.mockHttpResponse((m, u) => m === 'GET' && isRecent(u), page([]));
+    mock.mockHttpResponse((m, u) => {
+      const mine = m === 'GET' && isPassPage(u);
+      if (mine) vi.advanceTimersByTime(11_000);
+      return mine;
+    }, page([issue('PROJ-1')], 'token-1'));
+    mock.mockHttpResponse((m, u) => m === 'GET' && isPassPage(u, 'token-1'), page([issue('PROJ-2')]));
 
     sync();
 
-    const upsert = mock.entityOps.find(op => op.op === 'upsert')!;
-    const name = (upsert.args as { name: string }).name;
-    expect(new TextEncoder().encode(name).length).toBeLessThanOrEqual(255);
+    // Three seconds before Shoehorn ends the run at LIMITS.syncSeconds: enough to save the place and report.
+    expect(timeouts()).toEqual([LIMITS.syncSeconds - 3, LIMITS.syncSeconds - 3, LIMITS.syncSeconds - 3 - 11]);
+  });
+});
+
+describe('sync: saying what went wrong', () => {
+  it('reports the settings that are missing, and calls nothing', () => {
+    installCtx({ config: { jira_email: 'bot@acme.test' } });
+
+    const result = sync();
+
+    expect(result).toEqual({ success: false, itemsSynced: 0, message: "Not set up yet. Missing in the addon's settings: jira_base_url, jira_project, jira_api_token." });
+    expect(mock.httpRequests).toHaveLength(0);
+    expect(mock.entityOps).toHaveLength(0);
+  });
+
+  it('has no project key of its own to fall back on', () => {
+    installCtx({ config: { jira_base_url: 'https://acme.atlassian.net', jira_email: 'bot@acme.test' }, secrets: { jira_api_token: 't' } });
+
+    expect(sync().message).toContain('jira_project');
+    expect(mock.httpRequests).toHaveLength(0);
+  });
+
+  it("refuses a project key that isn't one, before it reaches a query", () => {
+    installCtx({ ...configured, config: { ...configured.config, jira_project: 'PROJ OR project=SECRET' } });
+
+    const result = sync();
+
+    expect(result.success).toBe(false);
+    expect(result.message).toBe('"PROJ OR project=SECRET" isn\'t a Jira project key. A key is letters, digits and underscores, such as PROJ.');
+    expect(mock.httpRequests).toHaveLength(0);
+  });
+
+  it.each([
+    [401, 'Jira answered 401. Check the email and the API token.'],
+    [403, 'Jira answered 403. Check the email and the API token.'],
+    [503, 'Jira answered 503.'],
+  ])('reports a %i from Jira and writes nothing', (status, message) => {
+    mock.mockHttpResponse((m, u) => m === 'GET' && isSearch(u), { status, body: { errorMessages: ['nope'] }, headers: {} });
+
+    expect(sync()).toEqual({ success: false, itemsSynced: 0, message });
+    expect(mock.entityOps).toHaveLength(0);
+    expect(deleted()).toEqual([]);
+  });
+
+  it("reports Jira's own words for a query it refuses", () => {
+    mock.mockHttpResponse((m, u) => m === 'GET' && isSearch(u), {
+      status: 400, body: { errorMessages: ["The value 'PROJ' does not exist for the field 'project'."] }, headers: {},
+    });
+
+    expect(sync()).toEqual({ success: false, itemsSynced: 0, message: "Jira answered 400: The value 'PROJ' does not exist for the field 'project'. Check the project key." });
+  });
+
+  it('reports a request that failed on the way, without throwing', () => {
+    mock.mockHttpFailure((m, u) => m === 'GET' && isSearch(u), 'timeout');
+
+    expect(sync()).toEqual({ success: false, itemsSynced: 0, message: 'The request to Jira failed: request timed out' });
+  });
+
+  it('reports a host its manifest may not call', () => {
+    installCtx({ ...configured, config: { ...configured.config, jira_base_url: 'https://jira.internal.example' } });
+
+    const result = sync();
+
+    expect(result.success).toBe(false);
+    expect(result.message).toMatch(/^Shoehorn refused the request to Jira: .*permissions\.network/);
+  });
+
+  it('reports a request Shoehorn refuses for what it is, such as a base URL that is no URL', () => {
+    mock.mockHttpError(
+      (m, u) => m === 'GET' && isSearch(u),
+      Object.assign(new Error('ctx.http.request: the URL has to start with http:// or https://'), { code: ErrorCode.VALIDATION }),
+    );
+
+    expect(sync()).toEqual({
+      success: false,
+      itemsSynced: 0,
+      message: 'Shoehorn refused the request to Jira: ctx.http.request: the URL has to start with http:// or https://',
+    });
+  });
+
+  it("doesn't blame Jira for a request Shoehorn itself failed", () => {
+    mock.mockHttpError((m, u) => m === 'GET' && isSearch(u), Object.assign(new Error('http request failed'), { code: ErrorCode.INTERNAL }));
+
+    expect(sync()).toEqual({
+      success: false,
+      itemsSynced: 0,
+      message: 'Shoehorn failed during the sync: http request failed. The next run tries again.',
+    });
+  });
+
+  it("reports an answer that isn't a list of issues", () => {
+    mock.mockHttpResponse((m, u) => m === 'GET' && isSearch(u), { status: 200, body: '<html>not json</html>', headers: {} });
+
+    expect(sync()).toEqual({ success: false, itemsSynced: 0, message: "Jira's answer wasn't a list of issues." });
+  });
+
+  it('lists an entity Shoehorn refuses, and still writes the others', () => {
+    jiraHas([issue('PROJ-1'), { key: 'PROJ 2', fields: { summary: 'A key that makes no id' } }, issue('PROJ-3')]);
+
+    const result = sync();
+
+    expect(result.success).toBe(true);
+    expect(result.itemsSynced).toBe(2);
+    expect(result.errors).toHaveLength(1);
+    expect(result.errors![0]).toMatch(/^jira-sync:proj 2: /);
+  });
+
+  // A refusal is Jira's to explain only when the call was a request to Jira. The same codes come
+  // from ctx.state, ctx.entities and ctx.secrets, and there they are a bug in this addon: told to
+  // an admin as a Jira setting, nobody could act on them.
+  it.each([ErrorCode.VALIDATION, ErrorCode.PERMISSION_DENIED, ErrorCode.UPSTREAM, ErrorCode.RESPONSE_TOO_LARGE, ErrorCode.NOT_FOUND])(
+    "throws %s from a call that isn't a request to Jira: a bug, not a setting",
+    code => {
+      jiraHas([issue('PROJ-1')]);
+      const thrown = Object.assign(new Error('"seen:98" would be one key too many, and 100 is the most'), { code });
+      mock.ctx.entities.upsertMany = () => {
+        throw thrown;
+      };
+
+      expect(() => sync()).toThrow(thrown);
+      expect(mock.logs.filter(l => l.level === 'warn')).toEqual([]);
+    },
+  );
+
+  it('throws them from ctx.state too', () => {
+    jiraHas([issue('PROJ-1')]);
+    const thrown = Object.assign(new Error('"seen:98" would be one key too many, and 100 is the most'), { code: ErrorCode.VALIDATION });
+    const set = mock.ctx.state.set.bind(mock.ctx.state);
+    mock.ctx.state.set = (key: string, value: unknown) => {
+      if (key.startsWith('seen:')) throw thrown;
+      set(key, value);
+    };
+
+    expect(() => sync()).toThrow(thrown);
+  });
+
+  // INTERNAL means Shoehorn failed, whichever call threw it. It isn't a bug here and it passes,
+  // so it is reported, and the next run goes on.
+  it("reports Shoehorn's own failure as Shoehorn's, from whichever call it came", () => {
+    jiraHas([issue('PROJ-1')]);
+    mock.ctx.entities.upsertMany = () => {
+      throw Object.assign(new Error('upsert entities failed'), { code: ErrorCode.INTERNAL });
+    };
+
+    expect(sync()).toEqual({
+      success: false,
+      itemsSynced: 0,
+      message: 'Shoehorn failed during the sync: upsert entities failed. The next run tries again.',
+    });
+  });
+
+  it('keeps what a run did before it failed: the issues it wrote and the entities Shoehorn refused', () => {
+    mock.mockHttpResponse((m, u) => m === 'GET' && isRecent(u), page([]));
+    mock.mockHttpResponse(
+      (m, u) => m === 'GET' && isPassPage(u),
+      page([issue('PROJ-1'), { key: 'PROJ 2', fields: { summary: 'A key that makes no id' } }, issue('PROJ-3')], 'token-1'),
+    );
+    mock.mockHttpResponse((m, u) => m === 'GET' && isPassPage(u, 'token-1'), { status: 503, body: {}, headers: {} });
+
+    const result = sync();
+
+    expect(result).toEqual({
+      success: false,
+      itemsSynced: 2,
+      message: 'Jira answered 503.',
+      errors: [expect.stringMatching(/^jira-sync:proj 2: /)],
+    });
+  });
+
+  it('lets a bug through as a throw: it is nobody else\'s failure', () => {
+    jiraHas([issue('PROJ-1')]);
+    mock.ctx.entities.upsertMany = () => {
+      throw new TypeError('undefined is not a function');
+    };
+
+    expect(() => sync()).toThrow('undefined is not a function');
+  });
+
+  it('logs one line at info for a run that pauses, too', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-26T10:00:00Z'));
+    mock.mockHttpResponse((m, u) => m === 'GET' && isRecent(u), page([]));
+    mock.mockHttpResponse((m, u) => {
+      const mine = m === 'GET' && isPassPage(u);
+      if (mine) vi.advanceTimersByTime(25_000); // the one page took most of the run
+      return mine;
+    }, page([issue('PROJ-1')], 'token-1'));
+
+    const result = sync();
+
+    expect(result.message).toBe('Synced 1 issue so far. The pass goes on in the next run.');
+    expect(mock.logs.filter(l => l.level !== 'debug')).toEqual([{ level: 'info', message: result.message }]);
+  });
+
+  it('logs one line for the run at info, and the requests at debug', () => {
+    jiraHas([issue('PROJ-1')]);
+
+    sync();
+
+    expect(mock.logs.filter(l => l.level === 'info')).toEqual([{ level: 'info', message: 'Synced 1 issue.' }]);
+    expect(mock.logs.some(l => l.level === 'debug')).toBe(true);
+    expect(JSON.stringify(mock.logs)).not.toContain('token-123');
+  });
+
+  it("logs what a request is for, and never its path or a page token", () => {
+    jiraHas([issue('PROJ-1')], [issue('PROJ-2')]);
+
+    sync();
+
+    const requests = mock.logs.filter(l => l.level === 'debug');
+    expect(requests).toEqual([
+      { level: 'debug', message: 'Jira search', fields: { order: 'ORDER BY updated DESC', maxResults: 50, firstPage: true } },
+      { level: 'debug', message: 'Jira search', fields: { order: 'ORDER BY key ASC', maxResults: 100, firstPage: true } },
+      { level: 'debug', message: 'Jira search', fields: { order: 'ORDER BY key ASC', maxResults: 100, firstPage: false } },
+    ]);
+    const all = JSON.stringify(mock.logs);
+    for (const never of ['rest/api', 'jql', 'nextPageToken', 'token-1', 'acme.atlassian.net', 'bot@acme.test']) {
+      expect(all).not.toContain(never);
+    }
+  });
+
+  it('logs a failure once, with the reason', () => {
+    mock.mockHttpResponse((m, u) => m === 'GET' && isSearch(u), { status: 401, body: {}, headers: {} });
+
+    sync();
+
+    expect(mock.logs.filter(l => l.level !== 'debug')).toEqual([
+      { level: 'warn', message: 'Jira answered 401. Check the email and the API token.' },
+    ]);
+  });
+});
+
+describe('sync: what an entity gets from its issue', () => {
+  it('builds the exact tag set for a fully populated issue', () => {
+    jiraHas([issue('PROJ-7', {
+      issuetype: { name: 'Bug' },
+      priority: { name: 'High' },
+      status: { name: 'In Progress' },
+      assignee: { displayName: 'Jane Doe' },
+      updated: '2026-11-01T00:00:00Z',
+    })]);
+
+    sync();
+
+    expect(written()[0]!.tags).toEqual([
+      'jira', 'proj', 'type:bug', 'priority:high', 'status:in progress', 'assignee:Jane Doe', 'updated:2026-11-01T00:00:00Z',
+    ]);
+  });
+
+  it('writes the issues of a project whose key has underscores under ids Shoehorn takes', () => {
+    installCtx({ ...configured, config: { ...configured.config, jira_project: 'MY_BIG_PROJ' } });
+    jiraHas([issue('MY_BIG_PROJ-1'), issue('MY_BIG_PROJ-2')]);
+
+    const result = sync();
+
+    expect(result).toMatchObject({ success: true, itemsSynced: 2 });
+    expect(result.errors).toBeUndefined();
+    expect(written().map(e => e.serviceId)).toEqual(['jira-sync:my-big-proj-1', 'jira-sync:my-big-proj-2']);
+    expect(written()[0]!.links).toEqual([{ name: 'Jira', url: 'https://acme.atlassian.net/browse/MY_BIG_PROJ-1', icon: 'Jira' }]);
+  });
+
+  it('knows those entities again when it cleans up', () => {
+    installCtx({
+      ...configured,
+      config: { ...configured.config, jira_project: 'MY_BIG_PROJ' },
+      entities: [
+        { serviceId: 'jira-sync:my-big-proj-1', name: 'MY_BIG_PROJ-1: still there', type: 'component' },
+        { serviceId: 'jira-sync:my-big-proj-2', name: 'MY_BIG_PROJ-2: deleted in Jira', type: 'component' },
+      ],
+    });
+    jiraHas([issue('MY_BIG_PROJ-1')]);
+
+    expect(sync()).toMatchObject({ success: true, message: 'Synced 1 issue and removed 1 that is no longer in Jira.' });
+    expect(deleted()).toEqual(['jira-sync:my-big-proj-2']);
+  });
+
+  it('takes the comma out of a name, because a tag may not hold one', () => {
+    jiraHas([
+      issue('PROJ-200', { assignee: { displayName: 'Smith, John' } }),
+      issue('PROJ-201', { assignee: { displayName: 'Doe,Jane' } }),
+    ]);
+
+    const result = sync();
+
+    expect(result.errors).toBeUndefined();
+    expect(written()[0]!.tags).toContain('assignee:Smith John');
+    expect(written()[1]!.tags).toContain('assignee:Doe Jane');
+  });
+
+  it('flattens a description in Atlassian Document Format into text', () => {
+    jiraHas([issue('PROJ-300', {
+      description: {
+        type: 'doc', version: 1,
+        content: [
+          { type: 'paragraph', content: [{ type: 'text', text: 'Users report' }] },
+          { type: 'paragraph', content: [{ type: 'text', text: 'a timeout.' }] },
+        ],
+      },
+    })]);
+
+    expect(sync().errors).toBeUndefined();
+    expect(written()[0]!.description).toContain('Users report');
+    expect(written()[0]!.description).toContain('a timeout.');
+  });
+
+  it('cuts a name and a description at the limit, in bytes', () => {
+    jiraHas([
+      issue('PROJ-301', { summary: 'x'.repeat(300), description: 'x'.repeat(5000) }),
+      issue('PROJ-302', { description: 'ä'.repeat(4000) }),
+    ]);
+
+    const result = sync();
+
+    expect(result.errors).toBeUndefined();
+    expect(bytes(written()[0]!.name)).toBe(LIMITS.entityNameBytes);
+    expect(bytes(written()[0]!.description)).toBe(LIMITS.entityDescriptionBytes);
+    expect(bytes(written()[1]!.description)).toBeLessThanOrEqual(LIMITS.entityDescriptionBytes);
   });
 });
 
 describe('handleRoute', () => {
-  it('GET /ping returns the addon identity', () => {
-    const resp = handleRoute({ method: 'GET', path: '/ping', query: {}, headers: {} });
-    expect(resp.status).toBe(200);
-    expect(resp.body).toEqual({ message: 'pong', addon: 'jira-sync' });
+  const get = (path: string) => handleRoute({ method: 'GET', path, query: {}, headers: {} });
+
+  it('GET /ping answers with the addon', () => {
+    expect(get('/ping')).toEqual({ status: 200, body: { message: 'pong', addon: 'jira-sync' } });
   });
 
-  it('POST /sync triggers a sync run and returns its result', () => {
-    mock.mockHttpResponse((m, u) => m === 'GET' && JQL_URL.test(u), searchResponse([]));
-    const resp = handleRoute({ method: 'POST', path: '/sync', query: {}, headers: {} });
-    expect(resp.status).toBe(200);
-    expect(resp.body).toEqual({ synced: 0, total: 0 });
-  });
+  it('GET /issues answers from the last sync, without calling Jira', () => {
+    jiraHas([issue('PROJ-10', {
+      status: { name: 'Open' }, issuetype: { name: 'Task' }, priority: { name: 'Low' },
+      assignee: { displayName: 'A B' }, updated: '2026-11-05T00:00:00Z',
+    })]);
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-26T10:00:00Z'));
+    sync();
+    const requestsBefore = mock.httpRequests.length;
 
-  it('GET /sync is not a valid route (only POST triggers a sync)', () => {
-    const resp = handleRoute({ method: 'GET', path: '/sync', query: {}, headers: {} });
-    expect(resp.status).toBe(404);
-    expect(mock.httpRequests).toHaveLength(0);
-  });
+    const res = get('/issues');
 
-  it('GET /issues fetches live from Jira and shapes the response for the widget', () => {
-    mock.mockHttpResponse((m, u) => m === 'GET' && u.includes('/rest/api/3/search/jql'), searchResponse([
-      {
-        key: 'PROJ-9',
-        fields: {
-          summary: 'Widget data shape',
-          status: { name: 'In Progress' },
-          priority: { name: 'High' },
-          issuetype: { name: 'Bug' },
-          assignee: { displayName: 'Jane Doe' },
-          updated: '2026-11-01T00:00:00Z',
-        },
-      },
-    ]));
-
-    const resp = handleRoute({ method: 'GET', path: '/issues', query: {}, headers: {} });
-
-    expect(resp.status).toBe(200);
-    const body = resp.body as { issues: Array<Record<string, unknown>>; total: number };
-    expect(body.total).toBe(1);
-    expect(body.issues[0]).toEqual({
-      key: 'PROJ-9',
-      summary: 'Widget data shape',
-      issueType: 'bug',
-      priority: 'high',
-      status: 'in progress',
-      assignee: 'Jane Doe',
-      updated: '2026-11-01T00:00:00Z',
-      jiraUrl: 'https://acme.atlassian.net/browse/PROJ-9',
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({
+      issues: [{
+        key: 'PROJ-10', summary: 'Summary of PROJ-10', issueType: 'task', priority: 'low', status: 'open',
+        assignee: 'A B', updated: '2026-11-05T00:00:00Z', jiraUrl: 'https://acme.atlassian.net/browse/PROJ-10',
+      }],
+      total: 1,
+      syncedAt: '2026-12-26T10:00:00.000Z',
     });
+    expect(mock.httpRequests).toHaveLength(requestsBefore);
   });
 
-  it('GET /issues reports a config error without calling Jira when unconfigured', () => {
+  it('GET /issues shows the most recently updated issues, at most 50', () => {
+    const recent = Array.from({ length: 60 }, (_, i) => issue(`PROJ-${900 - i}`));
+    mock.mockHttpResponse((m, u) => m === 'GET' && isRecent(u), page(recent.slice(0, 50)));
+    mock.mockHttpResponse((m, u) => m === 'GET' && isPassPage(u), page([]));
+
+    sync();
+
+    const recentRequest = mock.httpRequests.map(r => r.url).find(isRecent)!;
+    expect(param(recentRequest, 'maxResults')).toBe('50');
+    expect(recentRequest).not.toContain('description');
+    const body = get('/issues').body as { issues: Array<{ key: string }>; total: number };
+    expect(body.total).toBe(50);
+    expect(body.issues[0]!.key).toBe('PROJ-900');
+  });
+
+  it('answers /issues to GET only', () => {
+    expect(handleRoute({ method: 'POST', path: '/issues', query: {}, headers: {} }).status).toBe(404);
+  });
+
+  it('GET /issues is empty before the first sync', () => {
+    expect(get('/issues')).toEqual({ status: 200, body: { issues: [], total: 0, syncedAt: null } });
+  });
+
+  it('GET /config says what is set, without the token', () => {
+    const res = get('/config');
+
+    expect(res.body).toEqual({ configured: true, project: 'PROJ', hasCredentials: true });
+    expect(JSON.stringify(res.body)).not.toContain('token-123');
+  });
+
+  it('GET /config says when nothing is set', () => {
     installCtx({ config: {} });
-    const resp = handleRoute({ method: 'GET', path: '/issues', query: {}, headers: {} });
-    expect(resp.status).toBe(200);
-    expect((resp.body as { error?: string }).error).toContain('jira_base_url');
+
+    expect(get('/config').body).toEqual({ configured: false, project: '', hasCredentials: false });
+  });
+
+  it('has no route that starts a sync: a sync has its own time limit', () => {
+    expect(handleRoute({ method: 'POST', path: '/sync', query: {}, headers: {} }).status).toBe(404);
     expect(mock.httpRequests).toHaveLength(0);
   });
 
-  it('GET /issues reports the Jira error status instead of an empty success', () => {
-    mock.mockHttpResponse((m, u) => m === 'GET' && JQL_URL.test(u), { status: 401, body: {}, headers: {} });
-    const resp = handleRoute({ method: 'GET', path: '/issues', query: {}, headers: {} });
-    expect(resp.status).toBe(200);
-    const body = resp.body as { issues: unknown[]; total: number; error?: string };
-    expect(body.issues).toEqual([]);
-    expect(body.error).toBe('Jira API returned 401');
+  it('answers 404 for a path it has no route for, and names it', () => {
+    expect(get('/nonexistent')).toEqual({ status: 404, body: { error: 'not found', path: '/nonexistent' } });
+  });
+});
+
+describe('the manifest', () => {
+  // The addon holds an API token and only ever reads from Jira. A manifest that left the methods
+  // out allowed all five, so a later version could have written to Jira with that token and
+  // publishing it would have asked nobody: the methods were already granted.
+  it('asks for the one method the addon uses', () => {
+    const network = (manifest as { addon: { permissions: { network: Array<{ url: string; methods?: string[] }> } } }).addon.permissions.network;
+
+    expect(network).toEqual([{ url: 'https://*.atlassian.net/*', methods: ['GET'] }]);
   });
 
-  it.each([
-    ['neither credential set', {}, {}, false],
-    ['only email set', { jira_email: 'bot@acme.test' }, {}, false],
-    ['only token set', {}, { jira_api_token: 'token-123' }, false],
-    ['both set', { jira_email: 'bot@acme.test' }, { jira_api_token: 'token-123' }, true],
-  ] as const)('GET /config: %s -> hasCredentials=%s', (_label, config, secrets, expected) => {
-    installCtx({ config: { jira_base_url: 'https://acme.atlassian.net', ...config }, secrets });
-    const resp = handleRoute({ method: 'GET', path: '/config', query: {}, headers: {} });
-    expect((resp.body as { hasCredentials: boolean }).hasCredentials).toBe(expected);
+  it('sends nothing but GET requests, in a sync and from a route', () => {
+    jiraHas([issue('PROJ-1')], [issue('PROJ-2')]);
+
+    sync();
+    handleRoute({ method: 'GET', path: '/issues', query: {}, headers: {} });
+
+    expect(mock.httpRequests.length).toBeGreaterThan(1);
+    expect(new Set(mock.httpRequests.map(r => r.sent.method))).toEqual(new Set(['GET']));
   });
 
-  it('GET /config reports configuration status without leaking the token', () => {
-    const resp = handleRoute({ method: 'GET', path: '/config', query: {}, headers: {} });
-    expect(resp.status).toBe(200);
-    expect(resp.body).toMatchObject({ configured: true, project: 'PROJ', hasCredentials: true });
-    expect(JSON.stringify(resp.body)).not.toContain('token-123');
-  });
+  it("is refused a write to Jira by the manifest's own rules", () => {
+    let thrown: unknown;
+    try {
+      mock.ctx.http.request('POST', 'https://acme.atlassian.net/rest/api/3/issue', { body: '{}' });
+    } catch (e) {
+      thrown = e;
+    }
 
-  it('GET /config reports configured=false when jira_base_url is unset', () => {
-    installCtx({ config: {} });
-    const resp = handleRoute({ method: 'GET', path: '/config', query: {}, headers: {} });
-    expect((resp.body as { configured: boolean }).configured).toBe(false);
-  });
-
-  it('unknown routes return 404 with the requested path in the body', () => {
-    const resp = handleRoute({ method: 'GET', path: '/nope', query: {}, headers: {} });
-    expect(resp.status).toBe(404);
-    expect(resp.body).toEqual({ error: 'not found', path: '/nope' });
+    expect(thrown).toMatchObject({ code: ErrorCode.PERMISSION_DENIED });
+    expect(mock.httpRequests.map(r => r.sent.method)).not.toContain('POST');
   });
 });

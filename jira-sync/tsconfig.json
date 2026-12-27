@@ -3,13 +3,14 @@
     "target": "ES2020",
     "module": "ES2020",
     "moduleResolution": "bundler",
+    "lib": ["ES2020"],
+    "types": [],
     "strict": true,
-    "outDir": "dist",
-    "rootDir": "src",
-    "declaration": true,
+    "noEmit": true,
+    "resolveJsonModule": true,
     "esModuleInterop": true,
     "skipLibCheck": true,
     "verbatimModuleSyntax": true
   },
-  "include": ["src"]
+  "include": ["src/index.ts", "src/index.test.ts"]
 }
