@@ -6,6 +6,7 @@ Official addons that ship with the Shoehorn platform. Each subdirectory is a sel
 
 | Addon | Description | Tier |
 |-------|-------------|------|
+| [gitlab-crawler](./gitlab-crawler) | An example: keeps the projects of a GitLab group in the catalog, with a webhook and stored progress | scripted |
 | [jira-sync](./jira-sync) | Syncs Jira issues and shows them in a dashboard widget | scripted |
 
 ## Publishing
@@ -39,11 +40,12 @@ shoehorn addon publish --dir .
 
 ## Development
 
-Each addon depends on `@shoehorn-dev/addon-sdk` (linked locally from `../shoehorn-sdk`):
+Each addon gets `@shoehorn-dev/addon-sdk` from [JSR](https://jsr.io/@shoehorn-dev/addon-sdk). CI type checks, tests and builds every addon in this repository:
 
 ```bash
 cd jira-sync
-npm install        # Links the SDK from ../shoehorn-sdk
+npm install
+npm test
 npm run build      # Produces dist/addon.js + dist/frontend.js
 npm run typecheck  # Verify types
 ```
@@ -52,4 +54,4 @@ npm run typecheck  # Verify types
 
 1. Create a new directory: `mkdir my-addon && cd my-addon`
 2. Follow the Getting Started guide in the [SDK README](https://github.com/shoehorn-dev/shoehorn-sdk)
-3. Add it to the table above
+3. Add it to the table above and to the matrix in `.github/workflows/ci.yml`
