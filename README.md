@@ -39,11 +39,11 @@ shoehorn addon publish --dir .
 
 ## Development
 
-Each addon depends on `@shoehorn-dev/addon-sdk` (linked locally from `../sdk`):
+Each addon depends on `@shoehorn-dev/addon-sdk` (linked locally from `../shoehorn-sdk`):
 
 ```bash
 cd jira-sync
-npm install        # Links SDK from ../sdk
+npm install        # Links the SDK from ../shoehorn-sdk
 npm run build      # Produces dist/addon.js + dist/frontend.js
 npm run typecheck  # Verify types
 ```

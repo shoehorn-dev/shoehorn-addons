@@ -1,6 +1,6 @@
 # Jira Sync
 
-A Shoehorn addon that keeps one Jira project's issues in the catalog. It is also the addon to read next to your own: the Shoehorn SDK ships a copy of it as its example.
+A Shoehorn addon that keeps one Jira project's issues in the catalog. It is also the addon to read next to your own: the Shoehorn SDK's repository has a copy of it as its example.
 
 > Shoehorn 0.8.0 (the SDK preview) doesn't load addon UI, so the widget doesn't show there. The sync and the routes work.
 
