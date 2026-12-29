@@ -1,5 +1,5 @@
 /** The part of GitLab's API the crawler reads. */
-import type { HttpResponse } from '@shoehorn-dev/addon-sdk/backend';
+import { ErrorCode, isAddonError, type HttpResponse } from '@shoehorn-dev/addon-sdk/backend';
 
 export interface Project {
   id: number;
@@ -29,7 +29,6 @@ export class GitLabRefused extends Error {
 export interface Settings {
   url: string;
   group: string;
-  token: string;
 }
 
 /** The addon's settings, or what is missing from them. */
@@ -40,9 +39,7 @@ export function readSettings(): Settings | string {
   if (!url.startsWith('https://')) return 'gitlab_url has to start with https://';
   // A path such as platform/backend would need %2F, which Shoehorn refuses under a path pattern.
   if (!/^\d+$/.test(group)) return "group_id has to be the group's number, not its path";
-  const token = ctx.secrets.get('gitlab_token');
-  if (token === '') return 'Set the gitlab_token secret first';
-  return { url, group, token };
+  return { url, group };
 }
 
 export class GitLab {
@@ -78,10 +75,15 @@ export class GitLab {
   private get<T>(path: string): HttpResponse<T> {
     // A request that outlasts the run ends it as timed out, and that counts against the addon.
     const left = (this.deadline - Date.now()) / 1000;
-    return ctx.http.request<T>('GET', `${this.settings.url}/api/v4${path}`, {
-      headers: { 'PRIVATE-TOKEN': this.settings.token },
-      timeout: Math.max(1, Math.min(10, left)),
-    });
+    try {
+      return ctx.http.request<T>('GET', `${this.settings.url}/api/v4${path}`, {
+        secretHeaders: { 'PRIVATE-TOKEN': { secret: 'gitlab_token' } },
+        timeout: Math.max(1, Math.min(10, left)),
+      });
+    } catch (e) {
+      if (isAddonError(e) && e.code === ErrorCode.NOT_FOUND) throw new GitLabRefused(0, 'Set the gitlab_token secret first');
+      throw e;
+    }
   }
 
   private checked<T>(answer: HttpResponse<T>): T {

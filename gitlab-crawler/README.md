@@ -10,7 +10,7 @@ Puts the projects of a GitLab group and its subgroups in the Shoehorn catalog, a
 |---|---|
 | Project number | ID, so a rename or a move keeps the entity |
 | Full path | Name |
-| Group | Owner |
+| Group | Owner. A group whose path is the slug of a Shoehorn team makes that team the owner |
 | Archived | Lifecycle `deprecated` |
 | `mkdocs.yml` or another docs site | Type `website` |
 | `Dockerfile` | Type `service` |
@@ -24,7 +24,7 @@ Puts the projects of a GitLab group and its subgroups in the Shoehorn catalog, a
 | `group_id` | The group's number, not its path |
 | `gitlab_token` | Secret. A token with `read_api` from a user with the Reporter role in the group |
 
-For another GitLab, change the host in `manifest.json` too. A GitLab on a private address also has to be in `ADDONS_PRIVATE_HOSTS`, and Shoehorn has to trust its certificate.
+For another GitLab, change the host in `manifest.json` too, under `permissions.network` and in the `hosts` of `gitlab_token`. Shoehorn sends the token to that host only, and the addon's code never sees it. A GitLab on a private address also has to be in `ADDONS_PRIVATE_HOSTS`, and Shoehorn has to trust its certificate.
 
 ## Try it on a local GitLab
 

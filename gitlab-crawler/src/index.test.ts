@@ -122,6 +122,13 @@ describe('sync', () => {
     expect(JSON.stringify(mock.logs)).not.toContain('a-token');
   });
 
+  it('says so when nobody has set the token', () => {
+    mock = createMockCtx({ manifest, config: { gitlab_url: URL, group_id: '7' } });
+    (globalThis as { ctx?: AddonContext }).ctx = mock.ctx;
+    expect(sync()).toMatchObject({ success: false, message: expect.stringContaining('Set the gitlab_token secret first') });
+    expect(mock.httpRequests).toEqual([]);
+  });
+
   // Whatever the time each request takes, the crawl ends with the same catalog.
   it.each([0, 400, 1100, 2500, 9000])('ends with every project when a request takes %i ms', ms => {
     for (let id = 1; id <= 70; id++) project(id * 3);

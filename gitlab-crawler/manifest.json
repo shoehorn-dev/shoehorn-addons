@@ -5,7 +5,7 @@
   "metadata": {
     "slug": "gitlab-crawler",
     "name": "GitLab Crawler",
-    "version": "0.1.1",
+    "version": "0.1.3",
     "description": "Puts the projects of a GitLab group in the catalog and keeps them up to date.",
     "author": { "name": "Shoehorn" },
     "category": "integrations",
@@ -17,7 +17,7 @@
     "runtime": "quickjs",
     "permissions": {
       "network": [{ "url": "https://gitlab.corp.internal/api/v4/*", "methods": ["GET"] }],
-      "shoehorn": ["entities:write", "secrets:read"]
+      "shoehorn": ["entities:write", "entities:own"]
     },
     "sync": { "schedule": "*/5 * * * *", "function": "sync" },
     "limits": { "httpPerMinute": 300, "routeSeconds": 15 },
@@ -34,7 +34,7 @@
         "required": true,
         "placeholder": "42"
       },
-      "gitlab_token": { "label": "Access token with read_api", "type": "secret", "required": true }
+      "gitlab_token": { "label": "Access token with read_api", "type": "secret", "required": true, "hosts": ["gitlab.corp.internal"] }
     }
   }
 }
