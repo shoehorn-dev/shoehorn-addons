@@ -1,0 +1,39 @@
+# A GitLab to try the addon on. `node dev/setup.mjs` makes the certificate and the passwords in
+# dev/.local, starts this and waits for it.
+services:
+  gitlab:
+    image: gitlab/gitlab-ce:19.7.0-ce.0
+    container_name: gitlab-crawler-dev
+    hostname: gitlab.corp.internal
+    shm_size: 256m
+    mem_limit: 6g
+    env_file: .local/gitlab.env
+    environment:
+      GITLAB_OMNIBUS_CONFIG: |
+        external_url 'https://gitlab.corp.internal'
+        letsencrypt['enable'] = false
+        prometheus_monitoring['enable'] = false
+        puma['worker_processes'] = 2
+        sidekiq['concurrency'] = 5
+        gitlab_rails['gitlab_default_projects_features_builds'] = false
+        gitlab_rails['usage_ping_enabled'] = false
+    ports:
+      - "127.0.0.1:8929:443"
+    volumes:
+      - ./.local/tls:/etc/gitlab/ssl:ro
+      - config:/etc/gitlab
+      - logs:/var/log/gitlab
+      - data:/var/opt/gitlab
+    networks:
+      shoehorn:
+        aliases: [gitlab.corp.internal]
+
+volumes:
+  config:
+  logs:
+  data:
+
+networks:
+  shoehorn:
+    external: true
+    name: shoehorn-platform_shoehorn-net

@@ -1,0 +1,10 @@
+# What Shoehorn's API needs to reach that GitLab: the host on the operator's list, and the CA it
+# trusts. Added to the platform's own compose file:
+#
+#   GITLAB_CA=<this folder>/.local/ca.crt docker compose -f docker-compose.yml -f <this file> up -d --no-deps api
+services:
+  api:
+    environment:
+      ADDONS_PRIVATE_HOSTS: gitlab.corp.internal
+    volumes:
+      - ${GITLAB_CA:?the path of dev/.local/ca.crt}:/etc/ssl/certs/gitlab-dev-ca.pem:ro

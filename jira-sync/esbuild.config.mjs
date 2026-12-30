@@ -1,4 +1,4 @@
-import { build } from 'esbuild';
+import { build, context } from 'esbuild';
 
 const isWatch = process.argv.includes('--watch');
 
@@ -31,9 +31,13 @@ const frontendConfig = {
 };
 
 if (isWatch) {
-  await build({ ...backendConfig, plugins: [] });
-  await build({ ...frontendConfig, plugins: [] });
-  console.log('Watching for changes...');
+  // Rebuilds both bundles on every change, until Ctrl+C. build() would build once and let the
+  // script end. A build that fails removes its bundle, so the one from before the mistake can't
+  // be published.
+  for (const config of [backendConfig, frontendConfig]) {
+    const watcher = await context({ ...config, logLevel: 'info' });
+    await watcher.watch();
+  }
 } else {
   await build(backendConfig);
   console.log('Build complete: dist/addon.js');

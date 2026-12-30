@@ -1,0 +1,18 @@
+{
+  "name": "gitlab-crawler",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node esbuild.config.mjs",
+    "dev": "node esbuild.config.mjs --watch",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@shoehorn-dev/addon-sdk": "npm:@jsr/shoehorn-dev__addon-sdk@0.8.0-preview.2",
+    "esbuild": "^0.28.0",
+    "typescript": "^5.9.0",
+    "vitest": "^4.1.0"
+  }
+}

@@ -1,52 +1,42 @@
 /**
- * Jira Sync - Shoehorn Addon (scripted)
+ * Jira Sync: a Shoehorn addon that keeps one Jira project's issues in the catalog.
  *
- * Syncs Jira issues into the Shoehorn catalog as entities.
- * Uses ctx.http for Jira REST API, ctx.entities for catalog CRUD.
+ * Shoehorn calls `sync` on the schedule in manifest.json and `handleRoute` for requests to
+ * /api/v1/addons/jira-sync/... . `ctx` is Shoehorn's API inside the sandbox, and its calls are
+ * synchronous.
  *
- * Runtime contract:
- * - Functions receive JS objects as arguments (not JSON strings)
- * - Functions return JS objects (runtime wraps in JSON.stringify automatically)
- * - Host functions available: ctx.log, ctx.config, ctx.http, ctx.entities, ctx.secrets
+ * It is written to be read next to your own addon. The parts worth copying:
+ * - A sync is one pass over the source, and a pass can take several runs. What the next run
+ *   needs is in ctx.state (`Pass`), written so that a run can stop between any two calls.
+ * - A request gets no more time than the run has left, and a page that fails is asked for again
+ *   with half as many issues.
+ * - A failure that is the other side's (settings missing, Jira refusing the token, Jira down) is
+ *   returned as `success: false` with a message an admin can act on. Only a bug is thrown. A ctx
+ *   error is the other side's only where the call was a request to it: see `jiraFailure`.
+ * - Entities whose issue is gone from Jira are deleted at the end of a pass.
+ * - The route answers from what the last sync saved. It never calls Jira.
  */
-
-import type { RouteRequest, RouteResponse, EntityType } from '@shoehorn-dev/addon-sdk/backend';
+import { ErrorCode, LIMITS, isAddonError } from '@shoehorn-dev/addon-sdk/backend';
+import type { AddonEntityInput, RouteRequest, RouteResponse, SyncResult } from '@shoehorn-dev/addon-sdk/backend';
 
 interface JiraIssue {
-  key: string;
-  fields: {
-    summary: string;
-    // Jira Cloud's v3 API returns this as Atlassian Document Format, not a plain string.
-    description?: string | AdfNode;
-    status?: { name: string };
-    priority?: { name: string };
-    issuetype?: { name: string };
-    assignee?: { displayName: string };
+  key?: unknown;
+  fields?: {
+    summary?: string;
+    // Jira Cloud's v3 API returns this as Atlassian Document Format, not as text.
+    description?: unknown;
+    status?: { name?: string };
+    priority?: { name?: string };
+    issuetype?: { name?: string };
+    assignee?: { displayName?: string };
     updated?: string;
   };
 }
 
-// Minimal Atlassian Document Format node shape -- just enough to walk the
-// tree and pull out the `text` leaves. Full ADF has many node types; this
-// only needs the plain-text content, not formatting.
-interface AdfNode {
-  text?: string;
-  content?: AdfNode[];
-}
-
-interface JiraSearchResponse {
+/** One page of Jira's search. There is no total, and `nextPageToken` is there while there is more. */
+interface JiraPage {
   issues: JiraIssue[];
-  total: number;
-  maxResults: number;
-}
-
-interface EntityUpsert {
-  serviceId: string;
-  name: string;
-  type: EntityType;
-  description?: string;
-  tags?: string[];
-  links?: { name: string; url: string; icon?: string }[];
+  nextPageToken?: string;
 }
 
 interface JiraConfig {
@@ -56,210 +46,535 @@ interface JiraConfig {
   project: string;
 }
 
-// --- Config ---
-
-function getJiraConfig(): JiraConfig {
-  return {
-    baseUrl: ctx.config.get('jira_base_url'),
-    email: ctx.config.get('jira_email'),
-    token: ctx.secrets.get('jira_api_token'),
-    project: ctx.config.get('jira_project') || 'PROJ',
-  };
+/** How far the pass over the project has come. Kept in ctx.state between runs. */
+interface Pass {
+  /**
+   * `fetch`: reading Jira's pages. `clean`: every page is read, and what is gone gets deleted.
+   * `done`: the pass is over, and only its `seen:<n>` keys are left to drop.
+   */
+  phase: 'fetch' | 'clean' | 'done';
+  /** The site and the project the pass reads. With other settings its token and `seen` mean nothing. */
+  source: string;
+  /** Jira's token for the next page. None on the first page. */
+  token?: string;
+  /** How many issues the next page asks for. See `nextPage`. */
+  size: number;
+  /** How many `seen:<n>` keys hold the issue keys this pass has seen. */
+  chunks: number;
+  /** Issues written so far in this pass. */
+  synced: number;
+  /** Where the cleaning is in the catalog's list of components, once a run had to stop in it. */
+  cleanAt?: number;
+  /** Entities the cleaning of this pass has removed so far. */
+  removed?: number;
 }
 
-// ctx.secrets.get() can throw; callers rely on config always returning.
-function safeGetJiraConfig(): JiraConfig {
-  try {
-    return getJiraConfig();
-  } catch (e) {
-    ctx.log.error('Failed to read Jira configuration: ' + String(e));
-    return { baseUrl: '', email: '', token: '', project: 'PROJ' };
-  }
+/** What the widget shows of one issue. */
+interface IssueSummary {
+  key: string;
+  summary: string;
+  issueType: string;
+  priority: string;
+  status: string;
+  assignee: string;
+  updated: string;
+  jiraUrl: string;
 }
 
-function getAuthHeaders(config: JiraConfig): Record<string, string> {
-  const headers: Record<string, string> = {
-    'Accept': 'application/json',
-    'Content-Type': 'application/json',
-  };
-  if (config.email && config.token) {
-    headers['Authorization'] = 'Basic ' + btoa(config.email + ':' + config.token);
-  }
-  return headers;
+interface Recent {
+  syncedAt: string;
+  issues: IssueSummary[];
 }
 
-// --- Route Handler ---
+const SUMMARY_FIELDS = 'summary,status,issuetype,priority,assignee,updated';
+/** How many issues the widget shows. */
+const RECENT_ISSUES = 50;
+/** Issue keys under one `seen:<n>` state key: well inside LIMITS.stateValueBytes. */
+const SEEN_PER_KEY = 2000;
+/** How many refused entities a run lists before it only counts them. */
+const MOST_ERRORS = 20;
+/** How long before Shoehorn ends the run its last request has to be over, to save the place and report. */
+const SECONDS_TO_REPORT = 3;
 
-export function handleRoute(request: RouteRequest): RouteResponse {
-  ctx.log.info('Request: ' + request.method + ' ' + request.path);
-
-  if (request.path === '/ping') {
-    return { status: 200, body: { message: 'pong', addon: 'jira-sync' } };
-  }
-
-  if (request.path === '/sync' && request.method === 'POST') {
-    const result = sync();
-    return { status: 200, body: result };
-  }
-
-  if (request.path === '/issues') {
-    return handleListIssues();
-  }
-
-  if (request.path === '/config') {
-    return handleConfigStatus();
-  }
-
-  return { status: 404, body: { error: 'not found', path: request.path } };
+/** What a run has done so far. */
+interface Run {
+  written: number;
+  inPass: number;
+  errors: string[];
 }
 
-function handleListIssues(): RouteResponse {
-  const config = safeGetJiraConfig();
-  if (!config.baseUrl) {
-    return { status: 200, body: { issues: [], total: 0, error: 'jira_base_url not configured' } };
-  }
-
-  try {
-    const jql = 'project=' + config.project + ' ORDER BY updated DESC';
-    const fields = 'summary,status,issuetype,priority,assignee,updated';
-    const url = config.baseUrl + '/rest/api/3/search/jql?jql=' + encodeURIComponent(jql) + '&maxResults=50&fields=' + fields;
-    const headers = getAuthHeaders(config);
-
-    const resp = ctx.http.request<JiraSearchResponse>('GET', url, { headers });
-    if (resp.status !== 200) {
-      return { status: 200, body: { issues: [], total: 0, error: 'Jira API returned ' + resp.status } };
-    }
-
-    const data = resp.body;
-    if (!data || !Array.isArray(data.issues)) {
-      return { status: 200, body: { issues: [], total: 0, error: 'Unexpected Jira response shape' } };
-    }
-    const jiraIssues = data.issues;
-    const issues = jiraIssues.map((issue: JiraIssue) => ({
-      key: issue.key,
-      summary: issue.fields.summary || 'Untitled',
-      issueType: (issue.fields.issuetype?.name || '').toLowerCase(),
-      priority: (issue.fields.priority?.name || '').toLowerCase(),
-      status: (issue.fields.status?.name || '').toLowerCase(),
-      assignee: issue.fields.assignee?.displayName || '',
-      updated: issue.fields.updated || '',
-      jiraUrl: config.baseUrl + '/browse/' + issue.key,
-    }));
-
-    return { status: 200, body: { issues, total: data.total || issues.length } };
-  } catch (e) {
-    ctx.log.error('Failed to fetch issues from Jira: ' + String(e));
-    return { status: 500, body: { error: 'Failed to fetch issues from Jira' } };
-  }
+/** The run's time, as two moments. */
+interface Clock {
+  /** After this the run starts no new page: what is left is for the one under way. */
+  deadline: number;
+  /** A request has to be over by now. */
+  lastAnswer: number;
 }
 
-function handleConfigStatus(): RouteResponse {
-  const config = safeGetJiraConfig();
-  return {
-    status: 200,
-    body: {
-      configured: !!config.baseUrl,
-      project: config.project,
-      hasCredentials: !!(config.email && config.token),
-    },
-  };
-}
+/** A failure that isn't this addon's: it ends the run with `success: false` and this message. */
+class Reported extends Error {}
 
 // --- Sync ---
 
-export function sync(): { synced: number; total?: number; error?: string } {
-  ctx.log.info('Starting Jira sync...');
-
-  const config = safeGetJiraConfig();
-  if (!config.baseUrl) {
-    // Expected steady state for an installed-but-not-yet-configured addon,
-    // not an actionable failure -- logged at warn, not error, so it doesn't
-    // spam the log at error level every 5 minutes.
-    ctx.log.warn('jira_base_url not configured');
-    return { synced: 0, error: 'jira_base_url not configured' };
-  }
-
+export function sync(): SyncResult {
+  const run: Run = { written: 0, inPass: 0, errors: [] };
+  const started = Date.now();
+  const clock: Clock = {
+    deadline: started + (LIMITS.syncSeconds * 1000 * 2) / 3,
+    lastAnswer: started + (LIMITS.syncSeconds - SECONDS_TO_REPORT) * 1000,
+  };
   try {
-    const jql = 'project=' + config.project + ' ORDER BY updated DESC';
-    const fields = 'summary,status,issuetype,priority,assignee,updated,description';
-    const url = config.baseUrl + '/rest/api/3/search/jql?jql=' + encodeURIComponent(jql) + '&maxResults=50&fields=' + fields;
-    const headers = getAuthHeaders(config);
-
-    const resp = ctx.http.request<JiraSearchResponse>('GET', url, { headers });
-
-    if (resp.status !== 200) {
-      ctx.log.error('Jira API returned ' + resp.status);
-      return { synced: 0, error: 'Jira API returned ' + resp.status };
-    }
-
-    const data = resp.body;
-    if (!data || !Array.isArray(data.issues)) {
-      ctx.log.error('Unexpected Jira response shape: bodyType=' + typeof data);
-      return { synced: 0, error: 'Unexpected Jira response shape' };
-    }
-    const issues = data.issues;
-    ctx.log.debug('Issues found: ' + issues.length);
-    let synced = 0;
-
-    for (let i = 0; i < issues.length; i++) {
-      const issue = issues[i];
-      // Entity construction is inside the try so one malformed issue can't abort the rest of the loop.
-      try {
-        const entity: EntityUpsert = {
-          serviceId: 'jira-' + issue.key,
-          name: truncateUtf8Bytes(issue.key + ': ' + (issue.fields.summary || 'Untitled'), 255),
-          type: 'component',
-          description: truncateUtf8Bytes(asText(issue.fields.description), 4096),
-          tags: buildTags(config.project, issue),
-          links: [{
-            name: 'Jira',
-            url: config.baseUrl + '/browse/' + issue.key,
-            icon: 'Jira',
-          }],
-        };
-        ctx.entities.upsert(entity);
-        synced = synced + 1;
-      } catch (e) {
-        ctx.log.error('Failed to upsert ' + (issue && issue.key) + ': ' + String(e));
-      }
-    }
-
-    ctx.log.info('Jira sync complete: ' + synced + '/' + issues.length + ' issues synced');
-    return { synced, total: issues.length };
+    return runPass(readConfig(), clock, run);
   } catch (e) {
-    ctx.log.error('Jira sync failed: ' + String(e));
-    return { synced: 0, error: 'Sync failed: ' + String(e) };
+    if (isAddonError(e) && e.code === ErrorCode.RATE_LIMITED) {
+      // Out of calls for now. What is saved is where the next run starts.
+      return paused(run, 'The pass goes on in the next run.');
+    }
+    const message = reportable(e);
+    if (message === undefined) throw e; // a bug: let Shoehorn count it
+    ctx.log.warn(message);
+    // What the run did before it failed still happened: the next run goes on after it.
+    return result(run, message, false);
   }
+}
+
+function runPass(config: JiraConfig, clock: Clock, run: Run): SyncResult {
+  const source = config.baseUrl + ' ' + config.project;
+  let pass = ctx.state.get<Pass>('pass');
+  if (pass !== null && pass.phase === 'done') {
+    // The run that finished this pass stopped before it had dropped all of it.
+    drop(pass);
+    pass = null;
+  } else if (pass !== null && pass.source !== source) {
+    // The settings changed in the middle of the pass.
+    forget(pass);
+    pass = null;
+  }
+  if (pass === null) {
+    saveRecent(config, clock);
+    pass = { phase: 'fetch', source, size: LIMITS.entityBatch, chunks: 0, synced: 0 };
+  }
+  run.inPass = pass.synced;
+
+  while (pass.phase === 'fetch') {
+    if (Date.now() >= clock.deadline) return paused(run, 'The pass goes on in the next run.');
+
+    const response = nextPage(config, clock, pass);
+    if (response.status === 400 && pass.token !== undefined) {
+      // Page tokens expire. Without this one there is no way on, only a new pass.
+      forget(pass);
+      throw new Reported('Jira refused the saved page position. The next run starts the pass over.');
+    }
+    const found = pageOf(response);
+
+    const written = writeIssues(config, found.issues, run.errors);
+    pass = remember(pass, found.issues);
+    pass.synced += written;
+    run.written += written;
+    run.inPass = pass.synced;
+    // The page worked, so the next one may be larger again.
+    pass.size = Math.min(pass.size * 2, LIMITS.entityBatch);
+    if (found.nextPageToken === undefined) {
+      pass = { phase: 'clean', source, size: pass.size, chunks: pass.chunks, synced: pass.synced };
+    } else {
+      pass.token = found.nextPageToken;
+    }
+    ctx.state.set('pass', pass);
+  }
+
+  const removed = removeWhatIsGone(pass, clock.deadline);
+  if (removed === undefined) return paused(run, 'Removing the issues that are gone from Jira goes on in the next run.', false);
+  forget(pass);
+
+  let message = 'Synced ' + count(pass.synced, 'issue');
+  message += removed === 0 ? '.' : ' and removed ' + removed + ' that ' + (removed === 1 ? 'is' : 'are') + ' no longer in Jira.';
+  ctx.log.info(message);
+  return result(run, message);
+}
+
+/** The run stops here and the pass goes on next time. */
+function paused(run: Run, what: string, soFar = true): SyncResult {
+  const message = 'Synced ' + count(run.inPass, 'issue') + (soFar ? ' so far. ' : '. ') + what;
+  ctx.log.info(message);
+  return result(run, message);
+}
+
+function result(run: Run, message: string, success = true): SyncResult {
+  const out: SyncResult = { success, itemsSynced: run.written, message };
+  if (run.errors.length > 0) out.errors = run.errors;
+  return out;
+}
+
+function count(n: number, noun: string): string {
+  return n + ' ' + noun + (n === 1 ? '' : 's');
+}
+
+/** What an error means for the admin, when it is one this addon can't do anything about. */
+function reportable(e: unknown): string | undefined {
+  if (e instanceof Reported) return e.message;
+  // INTERNAL means Shoehorn failed, whichever call threw it. That isn't a bug here, and it passes.
+  if (isAddonError(e) && e.code === ErrorCode.INTERNAL) {
+    return 'Shoehorn failed during the sync: ' + e.message + '. The next run tries again.';
+  }
+  return undefined;
+}
+
+/**
+ * What a failed request to Jira means for the admin. Only a request is asked this: ctx.state,
+ * ctx.entities and ctx.secrets throw the same codes, and from them they are a bug in this addon,
+ * which no setting in Jira fixes. RATE_LIMITED and INTERNAL come back as they are: the run pauses
+ * on the first, and the second is Shoehorn's whatever the call.
+ */
+function jiraFailure(e: unknown): unknown {
+  if (!isAddonError(e)) return e;
+  if (e.code === ErrorCode.UPSTREAM) return new Reported('The request to Jira failed: ' + e.message);
+  if (e.code === ErrorCode.RESPONSE_TOO_LARGE) return new Reported("Jira's answer was too large to read: " + e.message);
+  if (e.code === ErrorCode.PERMISSION_DENIED || e.code === ErrorCode.VALIDATION) {
+    // The base URL isn't one the manifest allows, or isn't a URL at all.
+    return new Reported('Shoehorn refused the request to Jira: ' + e.message);
+  }
+  return e;
+}
+
+// --- Settings ---
+
+function readConfig(): JiraConfig {
+  const config: JiraConfig = {
+    baseUrl: ctx.config.get('jira_base_url').replace(/\/+$/, ''),
+    email: ctx.config.get('jira_email'),
+    project: ctx.config.get('jira_project').trim(),
+    token: ctx.secrets.get('jira_api_token'),
+  };
+  const missing = [
+    config.baseUrl === '' ? 'jira_base_url' : '',
+    config.email === '' ? 'jira_email' : '',
+    config.project === '' ? 'jira_project' : '',
+    config.token === '' ? 'jira_api_token' : '',
+  ].filter(name => name !== '');
+  if (missing.length > 0) {
+    throw new Reported("Not set up yet. Missing in the addon's settings: " + missing.join(', ') + '.');
+  }
+  // The key goes into a query. Anything that isn't a key stays out of it.
+  if (!/^[A-Za-z][A-Za-z0-9_]*$/.test(config.project)) {
+    throw new Reported(JSON.stringify(config.project) + " isn't a Jira project key. A key is letters, digits and underscores, such as PROJ.");
+  }
+  return config;
+}
+
+// --- Jira ---
+
+function search(config: JiraConfig, clock: Clock, order: string, maxResults: number, fields: string, token?: string) {
+  const jql = 'project=' + config.project + ' ' + order;
+  let path = '/rest/api/3/search/jql?jql=' + encodeURIComponent(jql) + '&maxResults=' + maxResults + '&fields=' + fields;
+  if (token !== undefined) path += '&nextPageToken=' + encodeURIComponent(token);
+  // What the request is for, not its path: a path carries the query, and for another API that
+  // is where the key would be. This is the line authors copy.
+  ctx.log.debug('Jira search', { order, maxResults, firstPage: token === undefined });
+  return ctx.http.request<unknown>('GET', config.baseUrl + path, {
+    headers: {
+      Accept: 'application/json',
+      Authorization: 'Basic ' + btoa(config.email + ':' + config.token),
+    },
+    // No more time than the run has. A request that Shoehorn cuts off with the run ends it as
+    // timed out, which counts toward switching the addon off. One that times out here throws
+    // UPSTREAM, and the run reports it as a failure on Jira's side.
+    timeout: Math.max(1, Math.floor((clock.lastAnswer - Date.now()) / 1000)),
+  });
+}
+
+/**
+ * Asks Jira for the pass's next page. A page over LIMITS.httpResponseBytes throws
+ * RESPONSE_TOO_LARGE, and it throws again every time it is asked for, so the pass would never get
+ * past it: it is asked again for half as many issues. The size is kept in the pass and grows back
+ * with every page that works. A request that fails on the way throws UPSTREAM, which says nothing
+ * about the page: it ends the run, and the next run asks for the same page again. What ends the
+ * run here is a failed request to Jira, and leaves as that (`jiraFailure`).
+ */
+function nextPage(config: JiraConfig, clock: Clock, pass: Pass) {
+  for (;;) {
+    let failure: unknown;
+    try {
+      return search(config, clock, 'ORDER BY key ASC', pass.size, SUMMARY_FIELDS + ',description', pass.token);
+    } catch (e) {
+      failure = e;
+    }
+    if (!(isAddonError(failure) && failure.code === ErrorCode.RESPONSE_TOO_LARGE) || pass.size === 1) throw jiraFailure(failure);
+    pass.size = Math.ceil(pass.size / 2);
+    ctx.state.set('pass', pass);
+    if (Date.now() >= clock.deadline) throw jiraFailure(failure);
+  }
+}
+
+/** The issues of a search answer. An answer that isn't one is the admin's to hear about. */
+function pageOf(response: { status: number; body: unknown }): JiraPage {
+  if (response.status === 401 || response.status === 403) {
+    throw new Reported('Jira answered ' + response.status + '. Check the email and the API token.');
+  }
+  if (response.status === 400) {
+    const said = (response.body as { errorMessages?: unknown[] } | null)?.errorMessages;
+    const words = Array.isArray(said) && typeof said[0] === 'string' ? ': ' + said[0] : '.';
+    throw new Reported('Jira answered 400' + words + ' Check the project key.');
+  }
+  if (response.status !== 200) {
+    throw new Reported('Jira answered ' + response.status + '.');
+  }
+  const body = response.body as { issues?: unknown; nextPageToken?: unknown; isLast?: unknown } | null;
+  if (body === null || typeof body !== 'object' || !Array.isArray(body.issues)) {
+    throw new Reported("Jira's answer wasn't a list of issues.");
+  }
+  const more = body.isLast !== true && typeof body.nextPageToken === 'string' && body.nextPageToken !== '';
+  return { issues: body.issues as JiraIssue[], nextPageToken: more ? (body.nextPageToken as string) : undefined };
+}
+
+// --- Entities ---
+
+/**
+ * The part of an entity's id that comes from the issue key. An id holds lowercase letters, digits,
+ * hyphens and colons, and a project key can hold an underscore, which becomes a hyphen here. Two
+ * keys never share an id for it: a project key has no hyphen of its own.
+ */
+const idPart = (key: string): string => key.toLowerCase().replace(/_/g, '-');
+
+const entityId = (key: string): string => ctx.addon.id + ':' + idPart(key);
+
+/** Writes a page of issues in one call and returns how many are in the catalog now. */
+function writeIssues(config: JiraConfig, issues: JiraIssue[], errors: string[]): number {
+  const entities: AddonEntityInput[] = [];
+  for (const issue of issues) {
+    if (typeof issue.key !== 'string' || issue.key === '') {
+      note(errors, 'An issue without a key was left out.');
+      continue;
+    }
+    const fields = issue.fields ?? {};
+    entities.push({
+      serviceId: entityId(issue.key),
+      name: truncateUtf8Bytes(issue.key + ': ' + (fields.summary || 'Untitled'), LIMITS.entityNameBytes),
+      type: 'component',
+      description: truncateUtf8Bytes(asText(fields.description), LIMITS.entityDescriptionBytes),
+      tags: buildTags(config.project, fields),
+      links: [{ name: 'Jira', url: config.baseUrl + '/browse/' + issue.key, icon: 'Jira' }],
+    });
+  }
+  if (entities.length === 0) return 0;
+
+  // One call for the page. An entity Shoehorn refuses comes back in `failed`, and the others are
+  // written: that is noted for the admin, and isn't a reason to stop.
+  const outcome = ctx.entities.upsertMany(entities);
+  for (const refused of outcome.failed) {
+    note(errors, refused.serviceId + ': ' + refused.error);
+  }
+  return outcome.created + outcome.updated + outcome.unchanged;
+}
+
+function note(errors: string[], text: string): void {
+  if (errors.length < MOST_ERRORS) errors.push(text);
+}
+
+// --- What this pass has seen, and what is gone ---
+
+/** Adds a page's issue keys to the pass. They are what the cleaning compares the catalog with. */
+function remember(pass: Pass, issues: JiraIssue[]): Pass {
+  const keys = issues.filter(i => typeof i.key === 'string').map(i => idPart(i.key as string));
+  if (keys.length === 0) return pass;
+
+  let index = Math.max(pass.chunks - 1, 0);
+  let chunk = pass.chunks === 0 ? [] : seenChunk(pass, index);
+  if (chunk.length + keys.length > SEEN_PER_KEY) {
+    index += 1;
+    chunk = [];
+  }
+  ctx.state.set('seen:' + index, chunk.concat(keys));
+  return { ...pass, chunks: index + 1 };
+}
+
+/**
+ * The issue keys under one `seen:<n>`. A key that is missing means the pass no longer knows what
+ * it saw, and cleaning up on its word would delete entities whose issue is still in Jira. The pass
+ * is dropped instead, and the next run starts it over.
+ */
+function seenChunk(pass: Pass, index: number): string[] {
+  const chunk = ctx.state.get<string[]>('seen:' + index);
+  if (chunk !== null) return chunk;
+  forget(pass);
+  throw new Reported('Part of what this pass had seen is missing, so nothing was removed. The next run starts the pass over.');
+}
+
+/**
+ * Deletes this addon's entities whose issue the pass didn't see, and returns how many the pass
+ * has removed in all. The catalog has no filter for "what this addon wrote", so the id's prefix is
+ * the filter, and the cleaning walks every component of the catalog.
+ *
+ * It keeps its place. A catalog can be larger than one run gets through, and a walk that began at
+ * the first page again every run would never finish: the pass would stay in `clean` and the addon
+ * would never ask Jira for anything again. When the time or the calls of a run are used up, the
+ * place is saved in the pass and the next run goes on from there. It returns undefined then. The
+ * place is saved as well when a call fails, so that a later run doesn't count a removal again.
+ *
+ * A page is cleaned before the next is listed. Each delete moves the rest of the list up by one,
+ * so the next page starts that much earlier. What someone else adds or removes in the meantime
+ * can move one of this addon's entities past the place: the next pass finds it.
+ */
+function removeWhatIsGone(pass: Pass, deadline: number): number | undefined {
+  const seen = new Set<string>();
+  for (let i = 0; i < pass.chunks; i++) {
+    for (const key of seenChunk(pass, i)) seen.add(key);
+  }
+
+  const prefix = ctx.addon.id + ':';
+  let offset = pass.cleanAt ?? 0;
+  let removed = pass.removed ?? 0;
+  const keepPlace = (): void => ctx.state.set('pass', { ...pass, cleanAt: offset, removed });
+  const pause = (): undefined => {
+    keepPlace();
+    return undefined;
+  };
+  try {
+    for (;;) {
+      if (Date.now() >= deadline) return pause();
+      const listed = ctx.entities.list({ type: 'component', limit: LIMITS.entityListMax, offset }).entities;
+      let removedHere = 0;
+      for (const entity of listed) {
+        if (!entity.serviceId.startsWith(prefix) || seen.has(entity.serviceId.slice(prefix.length))) continue;
+        // The page is listed again next run: what was deleted from it is gone, the rest is still there.
+        if (Date.now() >= deadline) return pause();
+        try {
+          ctx.entities.delete(entity.serviceId);
+        } catch (e) {
+          // Already gone is what was wanted.
+          if (!(isAddonError(e) && e.code === ErrorCode.NOT_FOUND)) throw e;
+        }
+        removed += 1;
+        removedHere += 1;
+      }
+      if (listed.length < LIMITS.entityListMax) return removed;
+      offset += listed.length - removedHere;
+    }
+  } catch (e) {
+    // Out of calls for this run. The place is kept, as when the time runs out.
+    if (isAddonError(e) && e.code === ErrorCode.RATE_LIMITED) return pause();
+    // Whatever else stopped it, what was removed so far is counted once: the place is kept when
+    // it can be. When that fails as well, the failure that stopped the cleaning is the one to report.
+    try {
+      keepPlace();
+    } catch {
+      // Nothing to add.
+    }
+    throw e;
+  }
+}
+
+/**
+ * Ends the pass. It is marked done before anything is deleted: a run can stop between two state
+ * calls, and a pass left in `clean` with part of `seen` gone would delete entities whose issue is
+ * still in Jira.
+ */
+function forget(pass: Pass): void {
+  const done: Pass = { ...pass, phase: 'done' };
+  ctx.state.set('pass', done);
+  drop(done);
+}
+
+/**
+ * Deletes a pass that is done: what it saw, then the pass. It goes one key past `chunks`, for a
+ * page whose keys were saved when the run stopped before the pass was.
+ */
+function drop(pass: Pass): void {
+  for (let i = 0; i <= pass.chunks; i++) ctx.state.delete('seen:' + i);
+  ctx.state.delete('pass');
+}
+
+// --- The issues the widget shows ---
+
+/** One request at the start of a pass: the most recently updated issues, kept for `/issues`. */
+function saveRecent(config: JiraConfig, clock: Clock): void {
+  let response;
+  try {
+    response = search(config, clock, 'ORDER BY updated DESC', RECENT_ISSUES, SUMMARY_FIELDS);
+  } catch (e) {
+    throw jiraFailure(e);
+  }
+  const found = pageOf(response);
+  const issues: IssueSummary[] = [];
+  for (const issue of found.issues) {
+    if (typeof issue.key !== 'string') continue;
+    const fields = issue.fields ?? {};
+    issues.push({
+      key: issue.key,
+      summary: fields.summary || 'Untitled',
+      issueType: (fields.issuetype?.name || '').toLowerCase(),
+      priority: (fields.priority?.name || '').toLowerCase(),
+      status: (fields.status?.name || '').toLowerCase(),
+      assignee: fields.assignee?.displayName || '',
+      updated: fields.updated || '',
+      jiraUrl: config.baseUrl + '/browse/' + issue.key,
+    });
+  }
+  const recent: Recent = { syncedAt: new Date().toISOString(), issues };
+  ctx.state.set('recent', recent);
+}
+
+// --- Routes ---
+
+export function handleRoute(request: RouteRequest): RouteResponse {
+  if (request.method === 'GET' && request.path === '/ping') {
+    return { status: 200, body: { message: 'pong', addon: ctx.addon.id } };
+  }
+  if (request.method === 'GET' && request.path === '/issues') {
+    // From the last sync. A call to Jira for every view of a widget would spend the addon's
+    // request budget on people looking at a dashboard.
+    const recent = ctx.state.get<Recent>('recent');
+    const issues = recent?.issues ?? [];
+    return { status: 200, body: { issues, total: issues.length, syncedAt: recent?.syncedAt ?? null } };
+  }
+  if (request.method === 'GET' && request.path === '/config') {
+    return {
+      status: 200,
+      body: {
+        configured: ctx.config.get('jira_base_url') !== '',
+        project: ctx.config.get('jira_project'),
+        hasCredentials: ctx.config.get('jira_email') !== '' && ctx.secrets.get('jira_api_token') !== '',
+      },
+    };
+  }
+  return { status: 404, body: { error: 'not found', path: request.path } };
 }
 
 // --- Helpers ---
 
-// asText flattens a Jira field that may be either a plain string (Jira
-// Server) or an Atlassian Document Format object (Jira Cloud's REST v3,
-// which is what this addon calls) into plain text. A non-string, non-ADF
-// value (or none at all) becomes ''.
+// A Jira text field is text (Jira Server) or Atlassian Document Format (Jira Cloud's v3 API).
+// Anything else, or nothing, becomes ''.
 function asText(value: unknown): string {
   if (typeof value === 'string') return value;
-  if (value && typeof value === 'object') {
-    return adfToText(value as AdfNode).trim();
-  }
+  if (value && typeof value === 'object') return adfToText(value as AdfNode).trim();
   return '';
 }
 
-function adfToText(node: AdfNode): string {
-  let out = typeof node.text === 'string' ? node.text : '';
-  if (Array.isArray(node.content)) {
-    for (const child of node.content) {
-      if (child && typeof child === 'object') {
-        out += adfToText(child) + ' ';
+// Just enough of Atlassian Document Format to pull the text out of it.
+interface AdfNode {
+  text?: string;
+  content?: AdfNode[];
+}
+
+// A loop with its own stack, not a function that calls itself: the sandbox's call stack is a few
+// hundred calls deep, and a document's depth is the author's to choose.
+function adfToText(root: AdfNode): string {
+  let out = '';
+  const todo: AdfNode[] = [root];
+  while (todo.length > 0) {
+    const node = todo.pop() as AdfNode;
+    if (typeof node.text === 'string') out += node.text + ' ';
+    if (Array.isArray(node.content)) {
+      for (let i = node.content.length - 1; i >= 0; i--) {
+        const child = node.content[i];
+        if (child && typeof child === 'object') todo.push(child);
       }
     }
   }
   return out;
 }
 
-// Truncates to maxBytes of UTF-8, not of JS string length -- the platform's
-// limits are byte-based, and the sandbox has no TextEncoder to lean on.
+// Shoehorn's limits on a name and a description are in bytes of UTF-8, and the sandbox has no
+// TextEncoder to count them with.
 function truncateUtf8Bytes(s: string, maxBytes: number): string {
   if (typeof s !== 'string' || !s) return '';
   let bytes = 0;
@@ -269,34 +584,22 @@ function truncateUtf8Bytes(s: string, maxBytes: number): string {
     const charBytes = code <= 0x7f ? 1 : code <= 0x7ff ? 2 : code <= 0xffff ? 3 : 4;
     if (bytes + charBytes > maxBytes) break;
     bytes += charBytes;
-    if (code > 0xffff) i++; // surrogate pair: codePointAt already consumed 2 UTF-16 units
+    if (code > 0xffff) i++; // a surrogate pair is two units of the string
   }
   return s.substring(0, i);
 }
 
-// The platform stores tags comma-joined and splits them back apart on
-// read, so no tag may contain a comma. Applied once over the whole array
-// so no call site can accidentally skip it.
+// A tag can't hold a comma: Shoehorn keeps tags comma-joined.
 function sanitizeTags(tags: string[]): string[] {
   return tags.map(t => t.replace(/\s*,\s*/g, ' ').trim());
 }
 
-function buildTags(project: string, issue: JiraIssue): string[] {
+function buildTags(project: string, fields: NonNullable<JiraIssue['fields']>): string[] {
   const tags = ['jira', project.toLowerCase()];
-  if (issue.fields.issuetype?.name) {
-    tags.push('type:' + issue.fields.issuetype.name.toLowerCase());
-  }
-  if (issue.fields.priority?.name) {
-    tags.push('priority:' + issue.fields.priority.name.toLowerCase());
-  }
-  if (issue.fields.status?.name) {
-    tags.push('status:' + issue.fields.status.name.toLowerCase());
-  }
-  if (issue.fields.assignee?.displayName) {
-    tags.push('assignee:' + issue.fields.assignee.displayName);
-  }
-  if (issue.fields.updated) {
-    tags.push('updated:' + issue.fields.updated);
-  }
+  if (fields.issuetype?.name) tags.push('type:' + fields.issuetype.name.toLowerCase());
+  if (fields.priority?.name) tags.push('priority:' + fields.priority.name.toLowerCase());
+  if (fields.status?.name) tags.push('status:' + fields.status.name.toLowerCase());
+  if (fields.assignee?.displayName) tags.push('assignee:' + fields.assignee.displayName);
+  if (fields.updated) tags.push('updated:' + fields.updated);
   return sanitizeTags(tags);
 }
