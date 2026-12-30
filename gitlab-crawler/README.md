@@ -2,7 +2,8 @@
 
 Puts the projects of a GitLab group and its subgroups in the Shoehorn catalog, and keeps them up to date. Needs Shoehorn 0.8.0.
 
-- **Sync**, every 5 minutes: reads 25 projects at a time and carries on in the next run when time is up. A project that's gone from GitLab is removed after a crawl that saw every page.
+- **Sync**, every 5 minutes: reads 25 projects at a time and carries on in the next run when time is up. A project that's gone from GitLab, or that the token can't see any more, is removed after a crawl that saw every page. One whose files GitLab fails to give, or doesn't let the token read, keeps what the catalog has and is on the list of skipped projects.
+- **Large groups**: every crawl asks for the files of every project, 25 projects in one request. When GitLab fails on such a request, that page is read project by project. Our test GitLab, with 294 small projects, takes one run of about 10 seconds. Send the webhook for a change that can't wait.
 - **Routes**: `GET /progress` says how far the crawl is. `GET /skipped` lists the projects that couldn't be read or stored, and why.
 - **Webhook**: the event `project.changed` with `{"project": 12}` reads one project again. A project the crawl hasn't met yet waits for the next crawl.
 

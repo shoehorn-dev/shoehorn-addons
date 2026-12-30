@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { AddonContext, SyncResult } from '@shoehorn-dev/addon-sdk/backend';
+import { LIMITS, type AddonContext, type SyncResult } from '@shoehorn-dev/addon-sdk/backend';
 import { createMockCtx, type MockCtxResult } from '@shoehorn-dev/addon-sdk/testing';
 import manifest from '../manifest.json';
 import { cut, kindOf } from './entity.js';
 import { handleRoute, handleWebhook, sync } from './index.js';
+import { known } from './memory.js';
 
 // The addon only writes, and the mock keeps ctx.entities.list from a test as it does from the addon.
 // So these tests may read, and one below runs on the manifest as it is.
@@ -19,6 +20,7 @@ let files: Map<number, string[]>;
 let faults: Array<{ has: string; status: number }>;
 
 function project(id: number, more: Record<string, unknown> = {}): void {
+  if (!files.has(id)) files.set(id, []);
   const path = `platform/p${id}`;
   projects.set(id, {
     id, name: `p${id}`, path_with_namespace: path, description: null, web_url: `${URL}/${path}`,
@@ -26,7 +28,21 @@ function project(id: number, more: Record<string, unknown> = {}): void {
   });
 }
 
+/** GitLab's GraphQL: the file lists of many projects. One it fails on fails them all. */
+function fileLists(ids: string[]): { status: number; body: unknown; headers: Record<string, string> } {
+  const nodes = [];
+  for (const id of ids) {
+    const number = Number(id.split('/').pop());
+    const fault = faults.find(f => `/projects/${number}/repository/tree`.includes(f.has));
+    if (fault && fault.status !== 403 && fault.status !== 404) return { status: fault.status, body: { message: 'no' }, headers: {} };
+    const blobs = { nodes: (files.get(number) ?? []).map(name => ({ name })) };
+    nodes.push({ id, repository: fault ? null : { empty: false, tree: { trees: { nodes: [{ name: 'src' }] }, blobs } } });
+  }
+  return { status: 200, body: { data: { projects: { nodes } } }, headers: {} };
+}
+
 function answer(url: string): { status: number; body: unknown; headers: Record<string, string> } {
+  if (url.endsWith('/api/graphql')) return faults.find(f => f.has === 'graphql') ? { status: faults.find(f => f.has === 'graphql')!.status, body: {}, headers: {} } : fileLists(lastIds);
   const fault = faults.find(f => url.includes(f.has));
   if (fault) return { status: fault.status, body: { message: 'no' }, headers: {} };
   const ok = (body: unknown) => ({ status: 200, body, headers: {} });
@@ -55,15 +71,19 @@ function start(asked: typeof manifest = readable): void {
   const real = mock.ctx.http.request.bind(mock.ctx.http);
   mock.ctx.http.request = ((method: string, url: string, options?: never) => {
     lastUrl = url;
+    const sent = (options as { body?: string } | undefined)?.body;
+    lastIds = sent === undefined ? [] : (JSON.parse(sent) as { variables: { ids: string[] } }).variables.ids;
     tick?.();
     return real(method, url, options);
   }) as AddonContext['http']['request'];
   (globalThis as { ctx?: AddonContext }).ctx = mock.ctx;
 }
 let lastUrl = '';
+let lastIds: string[] = [];
 let tick: (() => void) | undefined;
 
 const names = (): string[] => mock.ctx.entities.list({ limit: 100 }).entities.map(e => e.serviceId).sort();
+const lastLog = () => mock.logs[mock.logs.length - 1];
 const last = (runs: SyncResult[]): SyncResult => runs[runs.length - 1]!;
 function untilDone(most = 50): SyncResult[] {
   const runs: SyncResult[] = [];
@@ -116,10 +136,11 @@ describe('sync', () => {
     sync();
     expect(mock.httpRequests.length).toBeGreaterThan(0);
     for (const r of mock.httpRequests) {
-      expect(r.url.startsWith(`${URL}/api/v4/`)).toBe(true);
+      expect(r.url.startsWith(`${URL}/api/v4/`) || r.url === `${URL}/api/graphql`).toBe(true);
       expect(r.url).not.toContain('a-token');
     }
     expect(JSON.stringify(mock.logs)).not.toContain('a-token');
+    expect(mock.httpRequests.every(r => r.sent.headers['private-token'] === 'a-token')).toBe(true);
   });
 
   it('says so when nobody has set the token', () => {
@@ -137,9 +158,81 @@ describe('sync', () => {
     const runs = untilDone(150);
 
     expect(runs.every(r => r.success)).toBe(true);
-    if (ms >= 1100) expect(runs.length).toBeGreaterThan(1);
+    // 70 projects are three pages of two requests, and an empty one: 9 s each is more than a run has.
+    if (ms === 9000) expect(runs.length).toBeGreaterThan(1);
+    else expect(runs).toHaveLength(1);
     expect(mock.ctx.entities.list({ limit: 1 }).total).toBe(70);
     expect(handleRoute({ method: 'GET', path: '/progress', query: {}, headers: {} }).body).toMatchObject({ crawling: false, lastCrawl: { projects: 70, removed: 0 } });
+  });
+
+  it('asks for the files of a page in one request', () => {
+    for (let id = 1; id <= 60; id++) project(id);
+    files.set(31, ['Dockerfile', 'go.mod']);
+    untilDone();
+    expect(mock.httpRequests.filter(r => r.url.endsWith('/api/graphql'))).toHaveLength(3);
+    expect(mock.httpRequests.filter(r => r.url.includes('/tree'))).toHaveLength(0);
+    expect(mock.ctx.entities.get('gitlab-crawler:31').entity).toMatchObject({ type: 'service', tags: expect.arrayContaining(['go']) });
+  });
+
+  // One bad repository fails the request for its page. Only that page is read one by one.
+  it('reads a page one by one when the request for all of it fails', () => {
+    for (let id = 1; id <= 60; id++) project(id);
+    files.set(3, ['Dockerfile']);
+    faults = [{ has: '/projects/30/repository', status: 500 }];
+    expect(last(untilDone())).toMatchObject({ success: true, message: 'Crawled 60 projects, removed 0, skipped 1' });
+    expect(mock.httpRequests.filter(r => r.url.endsWith('/api/graphql'))).toHaveLength(3);
+    expect(mock.httpRequests.filter(r => r.url.includes('/tree'))).toHaveLength(25);
+    expect(mock.ctx.entities.get('gitlab-crawler:3').entity?.type).toBe('service');
+  });
+
+  it.each([403, 404, 500])('works with a GitLab whose GraphQL answers %i', status => {
+    for (let id = 1; id <= 3; id++) project(id);
+    files.set(2, ['Dockerfile']);
+    faults = [{ has: 'graphql', status }];
+    expect(last(untilDone()).message).toBe('Crawled 3 projects, removed 0, skipped 0');
+    expect(mock.ctx.entities.get('gitlab-crawler:2').entity?.type).toBe('service');
+  });
+
+  it.each([401, 429])('stops when the request for a page answers %i', status => {
+    project(1);
+    faults = [{ has: 'graphql', status }];
+    expect(sync().success).toBe(false);
+    expect(mock.httpRequests.filter(r => r.url.includes('/tree'))).toHaveLength(0);
+  });
+
+  // A repository that hangs GitLab takes all the time of a request. The next run mustn't start with the same one.
+  it('gets past a page whose request never ends', () => {
+    for (let id = 1; id <= 30; id++) project(id);
+    const { http } = mock.ctx;
+    const real = http.request;
+    let hung = 0;
+    http.request = ((method: string, url: string, options: { body?: string; timeout: number }) => {
+      const asked = url.endsWith('/api/graphql') ? options.body! : url;
+      if (/Project\/7"|projects\/7\/repository/.test(asked)) {
+        hung += 1;
+        vi.advanceTimersByTime(options.timeout * 1000);
+        throw Object.assign(new Error('request timed out'), { code: 'UPSTREAM' });
+      }
+      vi.advanceTimersByTime(500);
+      return real(method as 'GET', url, options as never);
+    }) as AddonContext['http']['request'];
+    expect(last(untilDone(8)).message).toBe('Crawled 30 projects, removed 0, skipped 1');
+    expect(hung).toBeLessThanOrEqual(4);
+  });
+
+  it.each([
+    ['an error next to the data', { errors: [{ message: 'timeout' }], data: { projects: { nodes: [] } } }],
+    ['no data', {}],
+    ['a project left out', { data: { projects: { nodes: [] } } }],
+    ['no tree in a repository that has files', { data: { projects: { nodes: [{ id: 'gid://gitlab/Project/1', repository: { empty: false, tree: null } }] } } }],
+  ])('asks for the project itself when the answer has %s', (_name, body) => {
+    project(1);
+    files.set(1, ['Dockerfile']);
+    const { http } = mock.ctx;
+    const real = http.request;
+    http.request = ((method: string, url: string, options: never) => (url.endsWith('/api/graphql') ? { status: 200, headers: {}, body } : real(method as 'GET', url, options))) as AddonContext['http']['request'];
+    untilDone();
+    expect(mock.ctx.entities.get('gitlab-crawler:1').entity?.type).toBe('service');
   });
 
   it('removes what is gone, and keeps an entity through a rename', () => {
@@ -198,6 +291,157 @@ describe('sync', () => {
     expect(handleRoute({ method: 'GET', path: '/skipped', query: {}, headers: {} }).body).toEqual({
       skipped: [{ project: 2, path: 'platform/p2', reason: 'GitLab answered 500' }],
     });
+  });
+
+  // A tree that can't be read says nothing about a project the catalog has (P-ERR-2).
+  it.each([500, 503])('keeps what the catalog has when GitLab answers %i for a repository', status => {
+    project(1);
+    files.set(1, ['Dockerfile', 'go.mod']);
+    untilDone();
+    project(2);
+    faults = [{ has: '/projects/1/repository', status }];
+    expect(last(untilDone()).success).toBe(true);
+    expect(mock.ctx.entities.get('gitlab-crawler:1').entity).toMatchObject({ type: 'service', tags: expect.arrayContaining(['go']) });
+    expect(names()).toEqual(['gitlab-crawler:1', 'gitlab-crawler:2']);
+  });
+
+  it.each([[503, 1], [500, 3]])('stops when GitLab answers %i for every repository, after %i of them', (status, asked) => {
+    for (let id = 1; id <= 20; id++) project(id);
+    files.set(5, ['Dockerfile']);
+    untilDone();
+    const before = mock.httpRequests.length;
+    faults = [{ has: '/repository/tree', status }];
+
+    expect(sync()).toMatchObject({ success: false, itemsSynced: 0, message: expect.stringContaining(`GitLab answered ${status}`) });
+    expect(mock.httpRequests.slice(before).filter(r => r.url.includes('/tree'))).toHaveLength(asked);
+
+    faults = [];
+    untilDone();
+    expect(mock.ctx.entities.get('gitlab-crawler:5').entity?.type).toBe('service');
+    expect(names()).toHaveLength(20);
+  });
+
+  // The same project first in every run would be the end of every crawl (P-ERR-3).
+  it('goes on without a repository that stopped the run before', () => {
+    for (let id = 1; id <= 4; id++) project(id);
+    faults = [{ has: '/projects/2/repository', status: 504 }];
+
+    expect(sync()).toMatchObject({ success: false, message: expect.stringContaining('1 projects so far') });
+    expect(sync()).toMatchObject({ success: true, message: 'Crawled 4 projects, removed 0, skipped 1' });
+    expect(names()).toHaveLength(4);
+  });
+
+  it('does the same for one that never answers in time', () => {
+    for (let id = 1; id <= 3; id++) project(id);
+    const { http } = mock.ctx;
+    const real = http.request;
+    http.request = ((method: string, url: string, options?: never) => {
+      const { body } = (options ?? {}) as { body?: string };
+      if (url.includes('/projects/2/repository') || body?.includes('Project/2"')) throw Object.assign(new Error('request timed out'), { code: 'UPSTREAM' });
+      return real(method as 'GET', url, options);
+    }) as AddonContext['http']['request'];
+    expect(sync().success).toBe(false);
+    expect(sync()).toMatchObject({ success: true, message: 'Crawled 3 projects, removed 0, skipped 1' });
+  });
+
+  // One run has time for some hundred deletes. The next goes on where it stopped (P-CR-3).
+  it('removes more than one run has time for', () => {
+    for (let id = 1; id <= 300; id++) project(id);
+    untilDone();
+    for (let id = 2; id <= 300; id++) projects.delete(id);
+    const remove = mock.ctx.entities.delete.bind(mock.ctx.entities);
+    mock.ctx.entities.delete = id => { vi.advanceTimersByTime(200); return remove(id); };
+
+    const begun = Date.now();
+    const runs = [sync()];
+    expect(Date.now() - begun).toBeLessThan(LIMITS.syncSeconds * 1000 - 5000);
+    runs.push(...untilDone());
+    expect(runs.length).toBeGreaterThan(2);
+    expect(runs[0]).toMatchObject({ success: true, message: expect.stringMatching(/removed \d+ so far/) });
+    expect(last(runs).message).toBe('Crawled 1 projects, removed 299, skipped 0');
+    expect(names()).toEqual(['gitlab-crawler:1']);
+  });
+
+  // Over 5,000 ids the lists take more than one value (P-QA-4).
+  it('remembers more projects than one value holds', () => {
+    const ids = Array.from({ length: 5001 }, (_, i) => i + 1);
+    known.write(new Set(ids));
+    expect(mock.ctx.state.get('known:parts')).toBe(2);
+    expect([...known.read()]).toEqual(ids);
+    known.write(new Set([7]));
+    expect([...known.read()]).toEqual([7]);
+    expect(mock.ctx.state.get('known:1')).toBeNull();
+  });
+
+  it('starts over when the group changes in the middle of a crawl', () => {
+    for (let id = 1; id <= 40; id++) project(id);
+    faults = [{ has: 'id_after=25', status: 500 }];
+    expect(sync().success).toBe(false);
+    faults = [];
+    const state = mock.ctx.state.get<{ source: string }>('crawl')!;
+    mock.ctx.state.set('crawl', { ...state, source: `${URL}#8` });
+    expect(sync()).toMatchObject({ success: true, message: 'Crawled 40 projects, removed 0, skipped 0' });
+  });
+
+  it('does not move past a project Shoehorn failed to store', () => {
+    project(1);
+    const { entities } = mock.ctx;
+    const real = entities.upsertMany;
+    entities.upsertMany = () => ({ created: 0, updated: 0, unchanged: 0, failed: [{ index: 0, serviceId: 'gitlab-crawler:1', code: 'INTERNAL', error: 'no' }] }) as never;
+    expect(() => sync()).toThrow("Shoehorn didn't store gitlab-crawler:1");
+    entities.upsertMany = real;
+    expect(untilDone()[0]).toMatchObject({ success: true, itemsSynced: 1 });
+  });
+
+  // A token whose role drops still lists the projects. Read as empty, every entity lost its type and language.
+  it.each([403, 404])('keeps what the catalog has when the token may not read the files any more (%i)', status => {
+    for (const id of [1, 2]) {
+      project(id);
+      files.set(id, ['Dockerfile', 'go.mod']);
+    }
+    untilDone();
+    project(3);
+    faults = [{ has: '/repository/tree', status }];
+    expect(last(untilDone())).toMatchObject({ success: true, message: 'Crawled 3 projects, removed 0, skipped 3' });
+    expect(mock.ctx.entities.get('gitlab-crawler:1').entity).toMatchObject({ type: 'service' });
+    expect(mock.ctx.entities.get('gitlab-crawler:1').entity?.tags).toContain('go');
+    expect(mock.ctx.entities.get('gitlab-crawler:3').entity).toMatchObject({ type: 'component' });
+    const skipped = handleRoute({ method: 'GET', path: '/skipped' } as never).body as { skipped: Array<{ reason: string }> };
+    expect(skipped.skipped[0]!.reason).toBe("GitLab doesn't let the token read the files");
+
+    expect(handleWebhook({ event: 'project.changed', body: '{"project": 1}' } as never)).toMatchObject({ status: 502 });
+    expect(mock.ctx.entities.get('gitlab-crawler:1').entity).toMatchObject({ type: 'service' });
+  });
+
+  it.each([{ empty_repo: true }, { repository_access_level: 'disabled' }])('asks for no files of a project with %j', more => {
+    project(1, more);
+    faults = [{ has: '/repository/tree', status: 404 }];
+    expect(last(untilDone()).message).toBe('Crawled 1 projects, removed 0, skipped 0');
+    expect(names()).toEqual(['gitlab-crawler:1']);
+  });
+
+  it('goes on with a crawl that an older version of this addon started', () => {
+    project(1);
+    const { removed: _new, ...older } = { source: `${URL}#7`, startedAt: '2026-12-28T11:55:00Z', after: 0, seen: 0, skipped: [], removing: false, removed: 0 };
+    mock.ctx.state.set('crawl', older);
+    expect(last(untilDone()).message).toBe('Crawled 1 projects, removed 0, skipped 0');
+  });
+
+  it('keeps 100 of the skipped', () => {
+    for (let id = 1; id <= 130; id++) project(id);
+    const real = mock.ctx.entities.upsertMany.bind(mock.ctx.entities);
+    mock.ctx.entities.upsertMany = batch => ({ ...real([]), failed: batch.map((e, index) => ({ index, serviceId: e.serviceId, code: 'VALIDATION', error: 'no' })) });
+    expect(last(untilDone()).message).toBe('Crawled 130 projects, removed 0, skipped 100');
+  });
+
+  it('says in the log how each run ended', () => {
+    project(1);
+    sync();
+    expect(lastLog()).toMatchObject({ level: 'info', message: 'sync ended' });
+    faults = [{ has: '/groups/7/projects', status: 401 }];
+    sync();
+    expect(lastLog()).toMatchObject({ level: 'error', message: 'sync ended' });
+    expect(JSON.stringify(lastLog())).toContain('GitLab refused the token');
   });
 
   // A run can end between any two writes. Whichever one it is, the next runs repair it.
@@ -286,6 +530,19 @@ describe('handleWebhook', () => {
   it.each([['1'], [1.5], [0], [null], [undefined]])('refuses the project %j', bad => {
     expect(send(bad).status).toBe(400);
     expect(mock.httpRequests).toEqual([]);
+  });
+
+  it.each([
+    ['the project', '/projects/1', 500],
+    ['its files', '/repository/tree', 503],
+    ['the group', '/groups/7?', 401],
+  ])('answers 502 and logs it when GitLab fails on %s', (_, has, status) => {
+    project(1);
+    untilDone();
+    faults = [{ has, status }];
+    expect(send(1)).toMatchObject({ status: 502 });
+    expect(lastLog()).toMatchObject({ level: 'warn', message: 'webhook failed' });
+    expect(names()).toEqual(['gitlab-crawler:1']);
   });
 
   it('refuses another event', () => expect(send(1, 'push').status).toBe(400));

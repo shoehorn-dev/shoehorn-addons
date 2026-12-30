@@ -21,6 +21,12 @@ export interface Crawl {
   skipped: Skipped[];
   /** All projects are read, and what is gone is being removed. */
   removing: boolean;
+  /** How many are removed so far. */
+  removed: number;
+  /** The project whose files stopped the last run. The next one tries it once more and goes on without it. */
+  stuckOn?: number;
+  /** Up to this project the files are read one by one: the request for all of that page failed. */
+  oneByOneTo?: number;
 }
 
 export interface Finished {
@@ -66,6 +72,10 @@ export const known = new IdList('known');
 /** Projects this crawl met. */
 export const seen = new IdList('seen');
 
-export const readCrawl = (): Crawl | null => ctx.state.get<Crawl>('crawl');
+/** The crawl under way. One that a version before 0.2.0 started has no `removed`. */
+export function readCrawl(): Crawl | null {
+  const crawl = ctx.state.get<Crawl>('crawl');
+  return crawl === null ? null : { ...crawl, removed: crawl.removed ?? 0 };
+}
 export const saveCrawl = (crawl: Crawl): void => ctx.state.set('crawl', crawl);
 export const readFinished = (): Finished | null => ctx.state.get<Finished>('finished');

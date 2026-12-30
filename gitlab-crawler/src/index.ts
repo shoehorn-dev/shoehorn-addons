@@ -8,13 +8,14 @@ import { ErrorCode, isAddonError } from '@shoehorn-dev/addon-sdk/backend';
 import type { RouteRequest, RouteResponse, SyncResult, WebhookRequest, WebhookResponse } from '@shoehorn-dev/addon-sdk/backend';
 import { crawlOn, remove } from './crawl.js';
 import { toEntity } from './entity.js';
-import { GitLab, GitLabRefused, isDeleted, readSettings } from './gitlab.js';
+import { GitLab, GitLabRefused, isDeleted, NOT_ALLOWED, readSettings } from './gitlab.js';
 import { known, readCrawl, readFinished } from './memory.js';
 
 export function sync(): SyncResult {
   const settings = readSettings();
-  if (typeof settings === 'string') return { success: false, message: settings };
-  return crawlOn(settings);
+  const result = typeof settings === 'string' ? { success: false, message: settings } : crawlOn(settings);
+  ctx.log[result.success ? 'info' : 'error']('sync ended', { changed: result.itemsSynced ?? 0, message: result.message });
+  return result;
 }
 
 export function handleRoute(request: RouteRequest): RouteResponse {
@@ -53,15 +54,19 @@ export function handleWebhook(delivery: WebhookRequest): WebhookResponse {
     }
     const group = gitlab.groupPath();
     if (!`${project.namespace.full_path}/`.startsWith(`${group}/`)) return { status: 404, body: { error: "That project isn't in the crawled group" } };
-    // Only the crawl writes the list of known projects: ctx.state can't add to a value that a
-    // running sync is changing too. A new project waits for the crawl.
+    // Only the crawl writes the list of known projects: it reads the whole list, over several keys,
+    // and writes it back. A new project waits for the crawl.
     if (!known.read().has(id)) return { status: 202, body: { project: id, result: 'new, the next crawl adds it' } };
-    const { status } = ctx.entities.upsert(toEntity(project, gitlab.rootFiles(id)));
+    const files = gitlab.rootFiles(project);
+    if (files === null) throw new GitLabRefused(403, NOT_ALLOWED);
+    const { status } = ctx.entities.upsert(toEntity(project, files));
     return { status: 200, body: { project: id, result: status } };
   } catch (e) {
-    if (e instanceof GitLabRefused) return { status: 502, body: { error: e.message } };
-    if (isAddonError(e) && (e.code === ErrorCode.UPSTREAM || e.code === ErrorCode.PERMISSION_DENIED)) return { status: 502, body: { error: e.message } };
-    throw e;
+    const gitlabFailed = e instanceof GitLabRefused || (isAddonError(e) && (e.code === ErrorCode.UPSTREAM || e.code === ErrorCode.PERMISSION_DENIED));
+    if (!gitlabFailed) throw e;
+    const error = (e as Error).message;
+    ctx.log.warn('webhook failed', { project: id, error });
+    return { status: 502, body: { error } };
   }
 }
 
