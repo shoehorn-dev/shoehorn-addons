@@ -27,6 +27,10 @@ Puts the projects of a GitLab group and its subgroups in the Shoehorn catalog, a
 
 For another GitLab, change the host in `manifest.json` too, under `permissions.network` and in the `hosts` of `gitlab_token`. Shoehorn sends the token to that host only, and the addon's code never sees it. A GitLab on a private address also has to be in `ADDONS_PRIVATE_HOSTS`, and Shoehorn has to trust its certificate.
 
+### Who can see the projects
+
+Everyone who can see your Shoehorn catalog can see the projects the token can read, private ones included, with their descriptions. Shoehorn doesn't know who may see them in GitLab. Pick a group whose projects everyone may know about.
+
 ## Try it on a local GitLab
 
 Needs Docker, 6 GB of free memory and Shoehorn's own compose stack running.

@@ -42,7 +42,6 @@ interface JiraPage {
 interface JiraConfig {
   baseUrl: string;
   email: string;
-  token: string;
   project: string;
 }
 
@@ -63,8 +62,10 @@ interface Pass {
   chunks: number;
   /** Issues written so far in this pass. */
   synced: number;
-  /** Where the cleaning is in the catalog's list of components, once a run had to stop in it. */
-  cleanAt?: number;
+  /** The project has more issues than the pass can remember, so it can't say which are gone. */
+  tooMany?: boolean;
+  /** The last of this addon's entities the cleaning has looked at, once a run had to stop in it. */
+  cleanAfter?: string;
   /** Entities the cleaning of this pass has removed so far. */
   removed?: number;
 }
@@ -91,6 +92,8 @@ const SUMMARY_FIELDS = 'summary,status,issuetype,priority,assignee,updated';
 const RECENT_ISSUES = 50;
 /** Issue keys under one `seen:<n>` state key: well inside LIMITS.stateValueBytes. */
 const SEEN_PER_KEY = 2000;
+/** How many such keys there is room for next to `pass` and `recent`. */
+const MOST_CHUNKS = LIMITS.stateKeys - 2;
 /** How many refused entities a run lists before it only counts them. */
 const MOST_ERRORS = 20;
 /** How long before Shoehorn ends the run its last request has to be over, to save the place and report. */
@@ -174,14 +177,31 @@ function runPass(config: JiraConfig, clock: Clock, run: Run): SyncResult {
     run.inPass = pass.synced;
     // The page worked, so the next one may be larger again.
     pass.size = Math.min(pass.size * 2, LIMITS.entityBatch);
-    if (found.nextPageToken === undefined) {
-      pass = { phase: 'clean', source, size: pass.size, chunks: pass.chunks, synced: pass.synced };
-    } else {
+    if (found.nextPageToken !== undefined) {
       pass.token = found.nextPageToken;
+    } else {
+      // The pass is only saved as read to the end once Jira has confirmed it. Until then the next
+      // run reads this page again, which writes nothing twice.
+      if (Date.now() >= clock.lastAnswer) return paused(run, 'The pass goes on in the next run.');
+      confirmAccess(config, clock, pass);
+      pass = { ...pass, phase: 'clean', token: undefined };
     }
     ctx.state.set('pass', pass);
   }
 
+  if (pass.tooMany) {
+    forget(pass);
+    throw new Reported(config.project + ' has more than ' + MOST_CHUNKS * SEEN_PER_KEY + ' issues, which is more than this addon can compare with the catalog. Synced ' + count(pass.synced, 'issue') + ' and removed nothing.');
+  }
+  if (pass.chunks === 0) {
+    if (ctx.entities.listMine({ limit: 1 }).entities.length > 0) {
+      // The account sees the project and no issue in it: the project was emptied, or the account may
+      // no longer see its issues. Keeping issues that are gone does less harm than removing them all.
+      forget(pass);
+      throw new Reported('Jira lists no issues in ' + config.project + ', and the catalog has issues from before. Nothing was removed: check the project and what the Jira account may see. If the project really is empty, uninstall the addon to remove them.');
+    }
+    keepRecent([]);
+  }
   const removed = removeWhatIsGone(pass, clock.deadline);
   if (removed === undefined) return paused(run, 'Removing the issues that are gone from Jira goes on in the next run.', false);
   forget(pass);
@@ -199,7 +219,8 @@ function paused(run: Run, what: string, soFar = true): SyncResult {
   return result(run, message);
 }
 
-function result(run: Run, message: string, success = true): SyncResult {
+/** A run in which Shoehorn refused every issue didn't work, whatever Jira answered. */
+function result(run: Run, message: string, success = run.written > 0 || run.errors.length === 0): SyncResult {
   const out: SyncResult = { success, itemsSynced: run.written, message };
   if (run.errors.length > 0) out.errors = run.errors;
   return out;
@@ -238,18 +259,20 @@ function jiraFailure(e: unknown): unknown {
 
 // --- Settings ---
 
+/** Whether the API token is set. The addon can't read it: the manifest ties it to Jira's hosts. */
+const hasToken = (): boolean => ctx.secrets.list().includes('jira_api_token');
+
 function readConfig(): JiraConfig {
   const config: JiraConfig = {
     baseUrl: ctx.config.get('jira_base_url').replace(/\/+$/, ''),
     email: ctx.config.get('jira_email'),
     project: ctx.config.get('jira_project').trim(),
-    token: ctx.secrets.get('jira_api_token'),
   };
   const missing = [
     config.baseUrl === '' ? 'jira_base_url' : '',
     config.email === '' ? 'jira_email' : '',
     config.project === '' ? 'jira_project' : '',
-    config.token === '' ? 'jira_api_token' : '',
+    hasToken() ? '' : 'jira_api_token',
   ].filter(name => name !== '');
   if (missing.length > 0) {
     throw new Reported("Not set up yet. Missing in the addon's settings: " + missing.join(', ') + '.');
@@ -270,11 +293,14 @@ function search(config: JiraConfig, clock: Clock, order: string, maxResults: num
   // What the request is for, not its path: a path carries the query, and for another API that
   // is where the key would be. This is the line authors copy.
   ctx.log.debug('Jira search', { order, maxResults, firstPage: token === undefined });
+  return get(config, clock, path);
+}
+
+function get(config: JiraConfig, clock: Clock, path: string) {
   return ctx.http.request<unknown>('GET', config.baseUrl + path, {
-    headers: {
-      Accept: 'application/json',
-      Authorization: 'Basic ' + btoa(config.email + ':' + config.token),
-    },
+    headers: { Accept: 'application/json' },
+    // Shoehorn puts the token in, and only for the hosts the manifest names.
+    secretHeaders: { Authorization: { secret: 'jira_api_token', username: config.email } },
     // No more time than the run has. A request that Shoehorn cuts off with the run ends it as
     // timed out, which counts toward switching the addon off. One that times out here throws
     // UPSTREAM, and the run reports it as a failure on Jira's side.
@@ -302,6 +328,41 @@ function nextPage(config: JiraConfig, clock: Clock, pass: Pass) {
     pass.size = Math.ceil(pass.size / 2);
     ctx.state.set('pass', pass);
     if (Date.now() >= clock.deadline) throw jiraFailure(failure);
+  }
+}
+
+/**
+ * Throws unless Jira accepts the token and shows the account the project. It answers a search with
+ * 200 and an empty last page when it doesn't, on a later page as well. A pass that lost access
+ * halfway looks complete, and cleaning up after it would delete the issues it never got to. What
+ * such a pass saw is no good, so it is dropped.
+ */
+function confirmAccess(config: JiraConfig, clock: Clock, pass: Pass): void {
+  const allowed = (path: string): boolean => {
+    let status: number;
+    try {
+      status = get(config, clock, path).status;
+    } catch (e) {
+      throw jiraFailure(e);
+    }
+    if (status === 200) return true;
+    if (status === 401 || status === 403 || status === 404) return false;
+    // Too many requests, or a failure of Jira's own. It says nothing about the settings.
+    throw new Reported('Jira answered ' + status + '.');
+  };
+  const refuse = (message: string): never => {
+    forget(pass);
+    throw new Reported(message);
+  };
+
+  ctx.log.debug('Jira access');
+  // The project alone doesn't tell. Jira treats a wrong token as a visitor without an account, and
+  // a visitor can see a public project.
+  if (!allowed('/rest/api/3/myself')) {
+    refuse("Jira doesn't accept the email and the API token, so nothing was removed. Check both in the addon's settings.");
+  }
+  if (!allowed('/rest/api/3/project/' + config.project)) {
+    refuse('Jira has no project ' + config.project + ' that this account can see, so nothing was removed. Check the project key and what the account may see.');
   }
 }
 
@@ -383,6 +444,7 @@ function remember(pass: Pass, issues: JiraIssue[]): Pass {
     index += 1;
     chunk = [];
   }
+  if (index >= MOST_CHUNKS) return { ...pass, tooMany: true };
   ctx.state.set('seen:' + index, chunk.concat(keys));
   return { ...pass, chunks: index + 1 };
 }
@@ -401,18 +463,12 @@ function seenChunk(pass: Pass, index: number): string[] {
 
 /**
  * Deletes this addon's entities whose issue the pass didn't see, and returns how many the pass
- * has removed in all. The catalog has no filter for "what this addon wrote", so the id's prefix is
- * the filter, and the cleaning walks every component of the catalog.
+ * has removed in all.
  *
- * It keeps its place. A catalog can be larger than one run gets through, and a walk that began at
- * the first page again every run would never finish: the pass would stay in `clean` and the addon
- * would never ask Jira for anything again. When the time or the calls of a run are used up, the
- * place is saved in the pass and the next run goes on from there. It returns undefined then. The
- * place is saved as well when a call fails, so that a later run doesn't count a removal again.
- *
- * A page is cleaned before the next is listed. Each delete moves the rest of the list up by one,
- * so the next page starts that much earlier. What someone else adds or removes in the meantime
- * can move one of this addon's entities past the place: the next pass finds it.
+ * It keeps its place: there can be more entities than one run gets through. When the time or the
+ * calls of a run are used up, the last entity it looked at is saved in the pass and the next run
+ * goes on after it. It returns undefined then. The place is saved as well when a call fails, so
+ * that a later run doesn't count a removal again.
  */
 function removeWhatIsGone(pass: Pass, deadline: number): number | undefined {
   const seen = new Set<string>();
@@ -421,9 +477,9 @@ function removeWhatIsGone(pass: Pass, deadline: number): number | undefined {
   }
 
   const prefix = ctx.addon.id + ':';
-  let offset = pass.cleanAt ?? 0;
+  let after = pass.cleanAfter;
   let removed = pass.removed ?? 0;
-  const keepPlace = (): void => ctx.state.set('pass', { ...pass, cleanAt: offset, removed });
+  const keepPlace = (): void => ctx.state.set('pass', { ...pass, cleanAfter: after, removed });
   const pause = (): undefined => {
     keepPlace();
     return undefined;
@@ -431,23 +487,16 @@ function removeWhatIsGone(pass: Pass, deadline: number): number | undefined {
   try {
     for (;;) {
       if (Date.now() >= deadline) return pause();
-      const listed = ctx.entities.list({ type: 'component', limit: LIMITS.entityListMax, offset }).entities;
-      let removedHere = 0;
-      for (const entity of listed) {
-        if (!entity.serviceId.startsWith(prefix) || seen.has(entity.serviceId.slice(prefix.length))) continue;
-        // The page is listed again next run: what was deleted from it is gone, the rest is still there.
-        if (Date.now() >= deadline) return pause();
-        try {
-          ctx.entities.delete(entity.serviceId);
-        } catch (e) {
-          // Already gone is what was wanted.
-          if (!(isAddonError(e) && e.code === ErrorCode.NOT_FOUND)) throw e;
+      const page = ctx.entities.listMine({ after, limit: LIMITS.entityListMax });
+      for (const entity of page.entities) {
+        if (!seen.has(entity.serviceId.slice(prefix.length))) {
+          if (Date.now() >= deadline) return pause();
+          remove(entity.serviceId);
+          removed += 1;
         }
-        removed += 1;
-        removedHere += 1;
+        after = entity.serviceId;
       }
-      if (listed.length < LIMITS.entityListMax) return removed;
-      offset += listed.length - removedHere;
+      if (page.next === null) return removed;
     }
   } catch (e) {
     // Out of calls for this run. The place is kept, as when the time runs out.
@@ -460,6 +509,15 @@ function removeWhatIsGone(pass: Pass, deadline: number): number | undefined {
       // Nothing to add.
     }
     throw e;
+  }
+}
+
+function remove(serviceId: string): void {
+  try {
+    ctx.entities.delete(serviceId);
+  } catch (e) {
+    // Already gone is what was wanted.
+    if (!(isAddonError(e) && e.code === ErrorCode.NOT_FOUND)) throw e;
   }
 }
 
@@ -509,6 +567,11 @@ function saveRecent(config: JiraConfig, clock: Clock): void {
       jiraUrl: config.baseUrl + '/browse/' + issue.key,
     });
   }
+  // No issues may also mean no access. What the widget shows stays until the pass has made sure.
+  if (issues.length > 0) keepRecent(issues);
+}
+
+function keepRecent(issues: IssueSummary[]): void {
   const recent: Recent = { syncedAt: new Date().toISOString(), issues };
   ctx.state.set('recent', recent);
 }
@@ -532,7 +595,7 @@ export function handleRoute(request: RouteRequest): RouteResponse {
       body: {
         configured: ctx.config.get('jira_base_url') !== '',
         project: ctx.config.get('jira_project'),
-        hasCredentials: ctx.config.get('jira_email') !== '' && ctx.secrets.get('jira_api_token') !== '',
+        hasCredentials: ctx.config.get('jira_email') !== '' && hasToken(),
       },
     };
   }
