@@ -16,6 +16,7 @@ let mock: MockCtxResult;
 /** A GitLab with these projects, changed by a test as it goes. */
 let projects: Map<number, Record<string, unknown>>;
 let files: Map<number, string[]>;
+let readmes: Map<number, unknown>;
 /** Answers a test puts in front of GitLab's own, by the text the path has. */
 let faults: Array<{ has: string; status: number }>;
 
@@ -36,7 +37,8 @@ function fileLists(ids: string[]): { status: number; body: unknown; headers: Rec
     const fault = faults.find(f => `/projects/${number}/repository/tree`.includes(f.has));
     if (fault && fault.status !== 403 && fault.status !== 404) return { status: fault.status, body: { message: 'no' }, headers: {} };
     const blobs = { nodes: (files.get(number) ?? []).map(name => ({ name })) };
-    nodes.push({ id, repository: fault ? null : { empty: false, tree: { trees: { nodes: [{ name: 'src' }] }, blobs } } });
+    const readme = { nodes: readmes.has(number) ? [{ name: 'README.md', rawTextBlob: readmes.get(number) }] : [] };
+    nodes.push({ id, repository: fault ? null : { empty: false, tree: { trees: { nodes: [{ name: 'src' }] }, blobs }, blobs: readme } });
   }
   return { status: 200, body: { data: { projects: { nodes } } }, headers: {} };
 }
@@ -50,8 +52,10 @@ function answer(url: string): { status: number; body: unknown; headers: Record<s
   const tree = /\/projects\/(\d+)\/repository\/tree/.exec(url);
   if (tree) {
     const names = files.get(Number(tree[1]));
-    return names === undefined ? missing : ok(names.map(name => ({ name })));
+    return names === undefined ? missing : ok([...names, ...(readmes.has(Number(tree[1])) ? ['README.md'] : [])].map(name => ({ name })));
   }
+  const readme = /\/projects\/(\d+)\/repository\/files\/README\.md\/raw\?ref=HEAD$/.exec(url);
+  if (readme) return readmes.has(Number(readme[1])) ? ok(readmes.get(Number(readme[1]))) : missing;
   const one = /\/projects\/(\d+)$/.exec(url);
   if (one) return projects.has(Number(one[1])) ? ok(projects.get(Number(one[1]))) : missing;
   if (/\/groups\/7\?/.test(url)) return ok({ full_path: 'platform' });
@@ -82,6 +86,7 @@ let lastUrl = '';
 let lastIds: string[] = [];
 let tick: (() => void) | undefined;
 
+const docs = () => mock.storedDocs().map(d => d.id).sort((a, b) => Number(a) - Number(b));
 const names = (): string[] => mock.ctx.entities.list({ limit: 100 }).entities.map(e => e.serviceId).sort();
 const lastLog = () => mock.logs[mock.logs.length - 1];
 const last = (runs: SyncResult[]): SyncResult => runs[runs.length - 1]!;
@@ -98,6 +103,7 @@ beforeEach(() => {
   vi.useFakeTimers({ now: new Date('2026-12-28T12:00:00Z') });
   projects = new Map();
   files = new Map();
+  readmes = new Map();
   faults = [];
   tick = undefined;
   start();
@@ -449,26 +455,34 @@ describe('sync', () => {
     for (let cutAt = 1; cutAt <= 40; cutAt++) {
       projects.clear();
       start();
-      for (let id = 1; id <= 30; id++) project(id);
+      for (let id = 1; id <= 30; id++) { project(id); readmes.set(id, `README ${id}`); }
       untilDone();
       projects.delete(4);
+      readmes.delete(5);
       project(31);
+      readmes.set(31, 'README 31');
 
       let writes = 0;
-      const { state, entities } = mock.ctx;
-      const real = { set: state.set.bind(state), delete: state.delete.bind(state), upsertMany: entities.upsertMany.bind(entities), remove: entities.delete.bind(entities) };
+      const { state, entities, docs: pages } = mock.ctx;
+      const real = {
+        set: state.set.bind(state), delete: state.delete.bind(state), upsertMany: entities.upsertMany.bind(entities), remove: entities.delete.bind(entities),
+        writePages: pages.upsertMany.bind(pages), removePage: pages.delete.bind(pages),
+      };
       const count = <A extends unknown[], R>(f: (...a: A) => R) => (...a: A): R => {
         if (++writes === cutAt) throw new Error('cut off');
         return f(...a);
       };
       Object.assign(state, { set: count(real.set), delete: count(real.delete) });
       Object.assign(entities, { upsertMany: count(real.upsertMany), delete: count(real.remove) });
+      Object.assign(pages, { upsertMany: count(real.writePages), delete: count(real.removePage) });
       let wasCut = false;
       try { sync(); } catch { wasCut = true; }
       Object.assign(state, { set: real.set, delete: real.delete });
       Object.assign(entities, { upsertMany: real.upsertMany, delete: real.remove });
+      Object.assign(pages, { upsertMany: real.writePages, delete: real.removePage });
 
       untilDone();
+      expect(docs(), `cut at write ${cutAt}`).toEqual([...projects.keys()].filter(id => id !== 5).sort((a, b) => a - b).map(String));
       const want = [...projects.keys()].map(id => `gitlab-crawler:${id}`).sort();
       expect(names(), `cut at write ${cutAt}`).toEqual(want);
       if (!wasCut) { expect(cutAt).toBeGreaterThan(8); return; }
@@ -488,6 +502,142 @@ describe('sync', () => {
   });
 });
 
+describe('READMEs', () => {
+  const graphqlOff = { has: 'graphql', status: 500 };
+
+  it.each([[[]], [[graphqlOff]]])('puts each README in search, next to its project (faults %j)', broken => {
+    project(1);
+    project(2);
+    project(3);
+    readmes.set(1, '# Payments\n\nTakes card payments.');
+    readmes.set(3, '  \n');
+    faults = broken;
+    expect(last(untilDone()).message).toBe('Crawled 3 projects, removed 0, skipped 0');
+    expect(mock.storedDocs()).toEqual([expect.objectContaining({
+      id: '1', title: 'platform/p1 README', body: '# Payments\n\nTakes card payments.', url: `${URL}/platform/p1/-/blob/HEAD/README.md`,
+      category: 'readme', entities: ['gitlab-crawler:1'],
+    })]);
+  });
+
+  it('keeps the text of a README that is valid JSON', () => {
+    project(1);
+    readmes.set(1, 42);
+    faults = [graphqlOff];
+    untilDone();
+    expect(mock.storedDocs()[0]!.body).toBe('42');
+  });
+
+  it('follows a change, and deletes what is gone', () => {
+    for (let id = 1; id <= 60; id++) { project(id); readmes.set(id, `README ${id}`); }
+    untilDone();
+    expect(docs()).toHaveLength(60);
+    readmes.set(1, 'New text');
+    readmes.delete(2);
+    readmes.set(3, '');
+    projects.delete(4);
+    project(5, { marked_for_deletion_on: '2026-12-28' });
+    project(6, { repository_access_level: 'disabled' });
+    project(7, { empty_repo: true });
+    untilDone();
+    expect(docs()).toEqual(['1', ...Array.from({ length: 53 }, (_, i) => String(i + 8))]);
+    expect(mock.storedDocs().find(d => d.id === '1')!.body).toBe('New text');
+  });
+
+  // What GitLab doesn't let us read says nothing about the copy we have.
+  it.each([
+    ['the files', '/projects/1/repository', 403],
+    ['the files', '/projects/1/repository', 500],
+    ['the README alone', '/projects/1/repository/files', 500],
+    ['the README alone', '/projects/1/repository/files', 403],
+    ['the README alone', '/projects/1/repository/files', 400],
+  ])('keeps the copy when %s can not be read (%s, %i)', (_what, has, status) => {
+    project(1);
+    project(2);
+    readmes.set(1, 'One');
+    readmes.set(2, 'Two');
+    untilDone();
+    readmes.set(2, 'Two, changed');
+    faults = [graphqlOff, { has, status }];
+    expect(last(untilDone())).toMatchObject({ success: true, message: 'Crawled 2 projects, removed 0, skipped 1' });
+    expect(mock.storedDocs().map(d => d.body).sort()).toEqual(['One', 'Two, changed']);
+    if (status !== 403) return;
+    expect(handleRoute({ method: 'GET', path: '/skipped' } as never).body).toMatchObject({ skipped: [{ reason: expect.stringContaining("doesn't let the token read the files") }] });
+  });
+
+  it.each([401, 429])('stops when the request for a README answers %i, and goes on afterwards', status => {
+    project(1);
+    readmes.set(1, 'One');
+    faults = [graphqlOff, { has: '/repository/files', status }];
+    expect(sync().success).toBe(false);
+    faults = [];
+    untilDone();
+    expect(docs()).toEqual(['1']);
+  });
+
+  it('says which README Shoehorn refused, and leaves no old copy of it', () => {
+    project(1);
+    readmes.set(1, 'Short');
+    untilDone();
+    readmes.set(1, 'a'.repeat(LIMITS.docBodyBytes + 1));
+    expect(last(untilDone())).toMatchObject({ success: true, message: 'Crawled 1 projects, removed 0, skipped 1' });
+    expect(docs()).toEqual([]);
+    expect(names()).toEqual(['gitlab-crawler:1']);
+  });
+
+  // ctx.http takes 1 MB. The page's answer is over it as well, so the page is read project by project.
+  it.each([1, 2])('goes on past README %i when it is larger than a whole answer', large => {
+    for (const id of [1, 2, 3]) { project(id); readmes.set(id, `README ${id}`); }
+    untilDone();
+    readmes.set(large, 'a'.repeat(LIMITS.httpResponseBytes + 1));
+    project(4);
+    projects.delete(3);
+    const run = last(untilDone());
+    expect(run).toMatchObject({ success: true, message: 'Crawled 3 projects, removed 1, skipped 1' });
+    expect(names()).toEqual(['gitlab-crawler:1', 'gitlab-crawler:2', 'gitlab-crawler:4']);
+    expect(docs()).toEqual([large === 1 ? '2' : '1']);
+    expect(mock.logs).toContainEqual(expect.objectContaining({
+      message: 'project skipped', fields: expect.objectContaining({ project: large, reason: expect.stringMatching(/^README: .*1048576/) }),
+    }));
+  });
+
+  // 25 READMEs of the longest kind are over 6 MB, and one call takes 2 MB.
+  it('sends long READMEs in more than one call', () => {
+    for (let id = 1; id <= 25; id++) { project(id); readmes.set(id, 'ö'.repeat(LIMITS.docBodyBytes / 2)); }
+    expect(last(untilDone()).message).toBe('Crawled 25 projects, removed 0, skipped 0');
+    expect(docs()).toHaveLength(25);
+  });
+
+  // Eight of these are 8 bytes short of the 2 MB a call takes, and what they name counts too.
+  it('leaves room for the names in a call that is full', () => {
+    for (let id = 1; id <= 9; id++) { project(id); readmes.set(id, '\u597d'.repeat(Math.floor(LIMITS.docBodyBytes / 3))); }
+    untilDone();
+    expect(docs()).toHaveLength(9);
+  });
+
+  it('does not move past a README Shoehorn failed to store', () => {
+    project(1);
+    readmes.set(1, 'One');
+    const real = mock.ctx.docs.upsertMany;
+    mock.ctx.docs.upsertMany = () => ({ created: 0, updated: 0, unchanged: 0, failed: [{ index: 0, id: '1', code: 'INTERNAL', error: 'no' }] }) as never;
+    expect(() => sync()).toThrow("Shoehorn didn't store the README of platform/p1");
+    mock.ctx.docs.upsertMany = real;
+    untilDone();
+    expect(docs()).toEqual(['1']);
+  });
+
+  it('deletes more than one run has time for', () => {
+    for (let id = 1; id <= 300; id++) { project(id); readmes.set(id, `README ${id}`); }
+    untilDone();
+    for (let id = 2; id <= 300; id++) readmes.delete(id);
+    const remove = mock.ctx.docs.delete.bind(mock.ctx.docs);
+    mock.ctx.docs.delete = id => { vi.advanceTimersByTime(200); return remove(id); };
+    const runs = untilDone();
+    expect(runs.length).toBeGreaterThan(2);
+    expect(runs.every(r => r.success)).toBe(true);
+    expect(docs()).toEqual(['1']);
+  });
+});
+
 describe('handleWebhook', () => {
   const send = (project: unknown, event = 'project.changed') => handleWebhook({ event, headers: {}, body: JSON.stringify({ project }) });
 
@@ -497,6 +647,44 @@ describe('handleWebhook', () => {
     project(1, { description: 'New text' });
     expect(send(1)).toEqual({ status: 200, body: { project: 1, result: 'updated' } });
     expect(mock.ctx.entities.get('gitlab-crawler:1').entity?.description).toBe('New text');
+  });
+
+  it('reads the README again, and deletes the copy of one that is gone', () => {
+    project(1);
+    readmes.set(1, 'Old');
+    untilDone();
+    readmes.set(1, 'New');
+    expect(send(1)).toEqual({ status: 200, body: { project: 1, result: 'updated' } });
+    expect(mock.storedDocs()[0]!.body).toBe('New');
+    expect(send(1).body).toMatchObject({ result: 'unchanged' });
+    readmes.delete(1);
+    expect(send(1).body).toMatchObject({ result: 'updated' });
+    expect(docs()).toEqual([]);
+
+    readmes.set(1, 'Back');
+    send(1);
+    projects.delete(1);
+    expect(send(1).body).toMatchObject({ result: 'removed' });
+    expect(docs()).toEqual([]);
+  });
+
+  it.each([503, 403])('answers 502 when GitLab gives %i for the README, and keeps the copy', status => {
+    project(1);
+    readmes.set(1, 'Old');
+    untilDone();
+    faults = [{ has: '/repository/files', status }];
+    expect(send(1).status).toBe(502);
+    expect(docs()).toEqual(['1']);
+  });
+
+  it.each([LIMITS.docBodyBytes, LIMITS.httpResponseBytes])('answers 422 for a README over %i bytes, and keeps no old copy', most => {
+    project(1);
+    readmes.set(1, 'Old');
+    untilDone();
+    readmes.set(1, 'a'.repeat(most + 1));
+    expect(send(1)).toMatchObject({ status: 422, body: { error: expect.stringContaining('README') } });
+    expect(docs()).toEqual([]);
+    expect(lastLog()).toMatchObject({ level: 'warn', message: 'README not copied', fields: { project: 1, reason: expect.stringContaining('README') } });
   });
 
   it('removes one that is gone, and the next crawl still ends well', () => {

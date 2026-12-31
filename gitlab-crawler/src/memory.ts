@@ -71,6 +71,8 @@ export class IdList {
 export const known = new IdList('known');
 /** Projects this crawl met. */
 export const seen = new IdList('seen');
+/** Projects this crawl met whose README's copy stays: it was written, or GitLab didn't let us look. */
+export const withReadme = new IdList('readme');
 
 /** The crawl under way. One that a version before 0.2.0 started has no `removed`. */
 export function readCrawl(): Crawl | null {

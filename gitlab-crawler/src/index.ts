@@ -1,5 +1,6 @@
 /**
- * GitLab Crawler: puts the projects of a GitLab group and its subgroups in the catalog.
+ * GitLab Crawler: puts the projects of a GitLab group and its subgroups in the catalog, and their
+ * READMEs in search.
  *
  * sync crawls, over as many runs as it takes. handleRoute answers how far it is, and
  * handleWebhook reads one project again without waiting for the crawl.
@@ -10,6 +11,7 @@ import { crawlOn, remove } from './crawl.js';
 import { toEntity } from './entity.js';
 import { GitLab, GitLabRefused, isDeleted, NOT_ALLOWED, readSettings } from './gitlab.js';
 import { known, readCrawl, readFinished } from './memory.js';
+import { readReadme, removeReadme, writeReadmes } from './readme.js';
 
 export function sync(): SyncResult {
   const settings = readSettings();
@@ -57,10 +59,20 @@ export function handleWebhook(delivery: WebhookRequest): WebhookResponse {
     // Only the crawl writes the list of known projects: it reads the whole list, over several keys,
     // and writes it back. A new project waits for the crawl.
     if (!known.read().has(id)) return { status: 202, body: { project: id, result: 'new, the next crawl adds it' } };
-    const files = gitlab.rootFiles(project);
+    const files = gitlab.root(project);
     if (files === null) throw new GitLabRefused(403, NOT_ALLOWED);
-    const { status } = ctx.entities.upsert(toEntity(project, files));
-    return { status: 200, body: { project: id, result: status } };
+    const read = files.readme === undefined ? readReadme(gitlab, project) : { text: files.readme };
+    const { status } = ctx.entities.upsert(toEntity(project, files.names));
+    // A README that is new during a crawl which is past this project goes when that crawl ends, and
+    // comes back with the next.
+    const { changed, refused } = writeReadmes(read.text === null ? [] : [{ project, text: read.text }]);
+    const [notCopied = read.refused] = refused;
+    const removed = (read.text === null || notCopied !== undefined) && removeReadme(id);
+    if (notCopied !== undefined) {
+      ctx.log.warn('README not copied', { project: id, reason: notCopied.reason });
+      return { status: 422, body: { project: id, error: notCopied.reason } };
+    }
+    return { status: 200, body: { project: id, result: status === 'unchanged' && (changed > 0 || removed) ? 'updated' : status } };
   } catch (e) {
     const gitlabFailed = e instanceof GitLabRefused || (isAddonError(e) && (e.code === ErrorCode.UPSTREAM || e.code === ErrorCode.PERMISSION_DENIED));
     if (!gitlabFailed) throw e;

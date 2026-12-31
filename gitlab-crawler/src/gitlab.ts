@@ -19,17 +19,35 @@ export interface Project {
   namespace: { full_path: string };
 }
 
+/** What a repository has in its root. */
+export interface Root {
+  names: string[];
+  /** The README's text, `null` without one. Not set when it still has to be asked for. */
+  readme?: string | null;
+}
+
+const README = 'README.md';
+const NAMES_AT_MOST = 100;
+
+/** A README with nothing in it is no README. */
+const readmeText = (text: string | null | undefined): string | null => (text == null || text.trim() === '' ? null : text);
+
 const hasNoFiles = (project: Project): boolean => project.empty_repo === true || project.repository_access_level === 'disabled';
 
 export const isDeleted = (project: Project): boolean => typeof project.marked_for_deletion_on === 'string';
 
-/** The file lists of many projects in one request, for which the REST API has one request each. */
-const FILE_LISTS = 'query($ids:[ID!]){projects(ids:$ids,first:100){nodes{id repository{empty tree{trees(first:100){nodes{name}} blobs(first:100){nodes{name}}}}}}}';
+/** The file lists and READMEs of many projects in one request, for which the REST API has two requests each. */
+const FILE_LISTS = `query($ids:[ID!]){projects(ids:$ids,first:100){nodes{id repository{empty blobs(paths:["${README}"]){nodes{rawTextBlob}} tree{trees(first:100){nodes{name}} blobs(first:100){nodes{name}}}}}}}`;
 
 interface Names { nodes: Array<{ name: string }> }
+interface Repository {
+  empty: boolean;
+  blobs?: { nodes: Array<{ rawTextBlob: string | null }> } | null;
+  tree: { trees: Names; blobs: Names } | null;
+}
 interface FileLists {
   errors?: unknown[];
-  data?: { projects?: { nodes: Array<{ id: string; repository: { empty: boolean; tree: { trees: Names; blobs: Names } | null } | null }> } | null };
+  data?: { projects?: { nodes: Array<{ id: string; repository: Repository | null }> } | null };
 }
 
 export const NOT_ALLOWED = "GitLab doesn't let the token read the files";
@@ -38,6 +56,11 @@ export const NOT_ALLOWED = "GitLab doesn't let the token read the files";
 export class GitLabRefused extends Error {
   constructor(readonly status: number, message: string) {
     super(message);
+  }
+
+  /** The next request gets the same answer, whatever it asks for: no token, a wrong one, or too many requests. */
+  get stopsAll(): boolean {
+    return [0, 401, 429].includes(this.status);
   }
 }
 
@@ -77,22 +100,33 @@ export class GitLab {
   }
 
   /**
-   * The names in the root of the repository: none when it is empty or switched off, and null when
-   * the token may not read it. GitLab says that with 403 or 404, which isn't "no files".
+   * The root of the repository: no names when it is empty or switched off, and null when the token
+   * may not read it. GitLab says that with 403 or 404, which isn't "no files".
    */
-  rootFiles(project: Project): string[] | null {
-    if (hasNoFiles(project)) return [];
-    const answer = this.get<Array<{ name: string }>>(`/projects/${project.id}/repository/tree?per_page=100`);
+  root(project: Project): Root | null {
+    if (hasNoFiles(project)) return { names: [], readme: null };
+    const answer = this.get<Array<{ name: string }>>(`/projects/${project.id}/repository/tree?per_page=${NAMES_AT_MOST}`);
     if (answer.status === 404 || answer.status === 403) return null;
-    return this.checked(answer).map(f => f.name);
+    const names = this.checked(answer).map(f => f.name);
+    return names.includes(README) || names.length >= NAMES_AT_MOST ? { names } : { names, readme: null };
+  }
+
+  /** The README's text, or null without one. */
+  readme(project: Project): string | null {
+    const answer = this.get<unknown>(`/projects/${project.id}/repository/files/${README}/raw?ref=HEAD`);
+    if (answer.status === 404) return null;
+    if (answer.status === 403) throw new GitLabRefused(403, NOT_ALLOWED);
+    const text = this.checked(answer);
+    // ctx.http parses an answer that happens to be JSON.
+    return readmeText(typeof text === 'string' ? text : JSON.stringify(text));
   }
 
   /**
-   * rootFiles for a page of projects. One that isn't in the answer has to be asked for by itself, and
+   * root for a page of projects, READMEs included. One that isn't in the answer has to be asked for by itself, and
    * without an answer all of them: one repository GitLab fails on can fail the whole request.
    */
-  manyRootFiles(projects: Project[]): Map<number, string[] | null> {
-    const lists = new Map<number, string[] | null>();
+  manyRoots(projects: Project[]): Map<number, Root | null> {
+    const lists = new Map<number, Root | null>();
     const ids = projects.filter(p => !isDeleted(p) && !hasNoFiles(p)).map(p => `gid://gitlab/Project/${p.id}`);
     if (ids.length === 0) return lists;
     const answer = this.send<FileLists>('POST', '/api/graphql', {
@@ -104,8 +138,10 @@ export class GitLab {
     for (const { id, repository } of data.projects.nodes) {
       const number = Number(id.slice(id.lastIndexOf('/') + 1));
       if (repository === null) lists.set(number, null);
-      else if (repository.tree !== null) lists.set(number, [...repository.tree.trees.nodes, ...repository.tree.blobs.nodes].map(f => f.name));
-      else if (repository.empty) lists.set(number, []);
+      else if (repository.tree !== null) {
+        const names = [...repository.tree.trees.nodes, ...repository.tree.blobs.nodes].map(f => f.name);
+        lists.set(number, { names, readme: readmeText(repository.blobs?.nodes[0]?.rawTextBlob) });
+      } else if (repository.empty) lists.set(number, { names: [], readme: null });
     }
     return lists;
   }
