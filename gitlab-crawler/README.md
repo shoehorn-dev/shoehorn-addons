@@ -6,6 +6,7 @@ Puts the projects of a GitLab group and its subgroups in the Shoehorn catalog an
 - **READMEs**: `README.md` in the root of the default branch. People find it in search and on the project's **Docs** tab, and an AI assistant can read it over MCP. When the file goes from GitLab, the next full crawl deletes the copy. A README over 256 KB isn't copied and is on the list of skipped projects. Shoehorn keeps 5,000 documents and 100 MB of text for an addon: the READMEs that don't fit are on that list too. The list has the first 100 of a crawl.
 - **Large groups**: every crawl asks for the files and the README of every project, 25 projects in one request. An answer can be 1 MB, so a page with very long READMEs is read project by project too. When GitLab fails on such a request, that page is read project by project. Our test GitLab, with 294 small projects, takes one run of about 10 seconds. Send the webhook for a change that can't wait.
 - **Routes**: `GET /progress` says how far the crawl is. `GET /skipped` lists the projects that couldn't be read or stored, and why.
+- **Reads**: what people and AI assistants can ask it. `open-merge-requests` asks GitLab for the open merge requests that wait longest, up to 50, in the whole group or, once the first crawl is done, in one project of the catalog. `skipped-projects` lists up to 100 projects that couldn't be read or stored. Try `shoehorn addon read gitlab-crawler open-merge-requests`.
 - **Webhook**: the event `project.changed` with `{"project": 12}` reads one project and its README again. A project the crawl hasn't met yet waits for the next crawl.
 
 | In GitLab | In the catalog |
@@ -31,7 +32,7 @@ For another GitLab, change the host in `manifest.json` too, under `permissions.n
 
 ### Who can see the projects
 
-Everyone who can sign in to Shoehorn can see the projects the token can read, private ones included, with their descriptions, and can read their READMEs. Shoehorn doesn't know who may see them in GitLab. Pick a group whose projects everyone may read about.
+Everyone who can sign in to Shoehorn can see the projects the token can read, private ones included, with their descriptions, and can read their READMEs. Everyone who may call addons can ask for the open merge requests. Shoehorn doesn't know who may see them in GitLab. Pick a group whose projects everyone may read about.
 
 ## Try it on a local GitLab
 

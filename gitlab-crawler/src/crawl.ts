@@ -1,8 +1,8 @@
 /** The crawl: one group, over as many runs as it takes. */
 import { ErrorCode, LIMITS, isAddonError, type AddonEntityInput, type SyncResult } from '@shoehorn-dev/addon-sdk/backend';
-import { entityId, toEntity } from './entity.js';
-import { GitLab, GitLabRefused, isDeleted, NOT_ALLOWED, type Project, type Root, type Settings } from './gitlab.js';
-import { type Crawl, known, MOST_SKIPPED_KEPT, readCrawl, saveCrawl, seen, withReadme, type Finished } from './memory.js';
+import { entityId, fitting, toEntity } from './entity.js';
+import { GitLab, GitLabRefused, isDeleted, NOT_ALLOWED, sourceOf, type Project, type Root, type Settings } from './gitlab.js';
+import { type Crawl, known, MOST_SKIPPED_KEPT, SKIPPED_BYTES, readCrawl, saveCrawl, seen, withReadme, type Finished } from './memory.js';
 import { readReadme, removeOtherReadmes, removeReadme, writeReadmes } from './readme.js';
 
 const PAGE = 25;
@@ -42,7 +42,8 @@ function whyStopped(e: unknown): Stop {
 }
 
 function skip(crawl: Crawl, project: Project, reason: string): void {
-  if (crawl.skipped.length < MOST_SKIPPED_KEPT) crawl.skipped.push({ project: project.id, path: project.path_with_namespace, reason });
+  const all = [...crawl.skipped, { project: project.id, path: project.path_with_namespace, reason }];
+  crawl.skipped = fitting(all.slice(0, MOST_SKIPPED_KEPT), SKIPPED_BYTES);
   ctx.log.warn('project skipped', { project: project.id, path: project.path_with_namespace, reason });
 }
 
@@ -78,7 +79,7 @@ function filesOfPage(gitlab: GitLab, crawl: Crawl, page: Project[], timeUp: () =
 export function crawlOn(settings: Settings, started = Date.now()): SyncResult {
   const deadline = started + LIMITS.syncSeconds * 1000 - SPARE_MS;
   const gitlab = new GitLab(settings, deadline);
-  const source = `${settings.url}#${settings.group}`;
+  const source = sourceOf(settings);
 
   let crawl = readCrawl();
   if (crawl === null || crawl.source !== source) {

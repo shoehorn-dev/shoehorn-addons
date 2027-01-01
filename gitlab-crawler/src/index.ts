@@ -2,16 +2,16 @@
  * GitLab Crawler: puts the projects of a GitLab group and its subgroups in the catalog, and their
  * READMEs in search.
  *
- * sync crawls, over as many runs as it takes. handleRoute answers how far it is, and
- * handleWebhook reads one project again without waiting for the crawl.
+ * sync crawls, over as many runs as it takes. handleRoute answers how far it is, handleWebhook
+ * reads one project again without waiting for the crawl, and handleRead answers people and agents.
  */
-import { ErrorCode, isAddonError } from '@shoehorn-dev/addon-sdk/backend';
-import type { RouteRequest, RouteResponse, SyncResult, WebhookRequest, WebhookResponse } from '@shoehorn-dev/addon-sdk/backend';
+import type { ReadRequest, RouteRequest, RouteResponse, SyncResult, WebhookRequest, WebhookResponse } from '@shoehorn-dev/addon-sdk/backend';
 import { crawlOn, remove } from './crawl.js';
 import { toEntity } from './entity.js';
-import { GitLab, GitLabRefused, isDeleted, NOT_ALLOWED, readSettings } from './gitlab.js';
+import { GitLab, gitlabFailure, GitLabRefused, isDeleted, NOT_ALLOWED, readSettings } from './gitlab.js';
 import { known, readCrawl, readFinished } from './memory.js';
 import { readReadme, removeReadme, writeReadmes } from './readme.js';
+import { openMergeRequests, skippedProjects } from './reads.js';
 
 export function sync(): SyncResult {
   const settings = readSettings();
@@ -37,6 +37,11 @@ export function handleRoute(request: RouteRequest): RouteResponse {
   }
   if (request.path === '/skipped') return { status: 200, body: { skipped: (crawl ?? last)?.skipped ?? [] } };
   return { status: 404, body: { error: 'Try /progress or /skipped' } };
+}
+
+/** Shoehorn only passes on the reads the manifest names. */
+export function handleRead({ name, params }: ReadRequest): unknown {
+  return name === 'open-merge-requests' ? openMergeRequests(params.project) : skippedProjects();
 }
 
 /** `{"project": 12}` with the event `project.changed` reads that project again. */
@@ -74,9 +79,8 @@ export function handleWebhook(delivery: WebhookRequest): WebhookResponse {
     }
     return { status: 200, body: { project: id, result: status === 'unchanged' && (changed > 0 || removed) ? 'updated' : status } };
   } catch (e) {
-    const gitlabFailed = e instanceof GitLabRefused || (isAddonError(e) && (e.code === ErrorCode.UPSTREAM || e.code === ErrorCode.PERMISSION_DENIED));
-    if (!gitlabFailed) throw e;
-    const error = (e as Error).message;
+    const error = gitlabFailure(e);
+    if (error === undefined) throw e;
     ctx.log.warn('webhook failed', { project: id, error });
     return { status: 502, body: { error } };
   }

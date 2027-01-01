@@ -24,13 +24,28 @@ export function kindOf(files: string[]): { type: WritableEntityType; language?: 
   return language === undefined ? { type } : { type, language };
 }
 
+/** How many bytes of UTF-8 one character takes. */
+function bytesOf(character: string): number {
+  const code = character.codePointAt(0)!;
+  return code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
+}
+
+/** The first of a list that fit in so many bytes of JSON together. */
+export function fitting<T>(list: T[], bytes: number): T[] {
+  let left = bytes;
+  return list.filter(item => {
+    for (const character of JSON.stringify(item)) left -= bytesOf(character);
+    left -= 1; // the comma
+    return left >= 0;
+  });
+}
+
 /** The start of a text that fits in so many bytes of UTF-8, cut between characters. */
 export function cut(text: string, bytes: number): string {
   let used = 0;
   let end = 0;
   for (const character of text) {
-    const code = character.codePointAt(0)!;
-    used += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
+    used += bytesOf(character);
     if (used > bytes) return text.slice(0, end);
     end += character.length;
   }

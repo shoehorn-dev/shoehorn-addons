@@ -3,8 +3,9 @@ import { LIMITS, type AddonContext, type SyncResult } from '@shoehorn-dev/addon-
 import { createMockCtx, type MockCtxResult } from '@shoehorn-dev/addon-sdk/testing';
 import manifest from '../manifest.json';
 import { cut, kindOf } from './entity.js';
-import { handleRoute, handleWebhook, sync } from './index.js';
-import { known } from './memory.js';
+import { handleRead, handleRoute, handleWebhook, sync } from './index.js';
+import { GitLab, NOT_GITLAB, type Project } from './gitlab.js';
+import { known, saveCrawl } from './memory.js';
 
 // The addon only writes, and the mock keeps ctx.entities.list from a test as it does from the addon.
 // So these tests may read, and one below runs on the manifest as it is.
@@ -19,6 +20,8 @@ let files: Map<number, string[]>;
 let readmes: Map<number, unknown>;
 /** Answers a test puts in front of GitLab's own, by the text the path has. */
 let faults: Array<{ has: string; status: number }>;
+/** The open merge requests, as GitLab answers them. */
+let mergeRequests: Array<Record<string, unknown>>;
 
 function project(id: number, more: Record<string, unknown> = {}): void {
   if (!files.has(id)) files.set(id, []);
@@ -56,6 +59,12 @@ function answer(url: string): { status: number; body: unknown; headers: Record<s
   }
   const readme = /\/projects\/(\d+)\/repository\/files\/README\.md\/raw\?ref=HEAD$/.exec(url);
   if (readme) return readmes.has(Number(readme[1])) ? ok(readmes.get(Number(readme[1]))) : missing;
+  const waiting = /\/(groups|projects)\/(\d+)\/merge_requests\?state=opened&scope=all&order_by=created_at&sort=asc&with_merge_status_recheck=true&per_page=(\d+)$/.exec(url);
+  if (waiting) {
+    const all = mergeRequests.filter(m => waiting[1] === 'groups' ? waiting[2] === '7' : m.project_id === Number(waiting[2]));
+    const more = all.length > Number(waiting[3]);
+    return { status: 200, body: all.slice(0, Number(waiting[3])), headers: { 'X-Next-Page': more ? '2' : '' } };
+  }
   const one = /\/projects\/(\d+)$/.exec(url);
   if (one) return projects.has(Number(one[1])) ? ok(projects.get(Number(one[1]))) : missing;
   if (/\/groups\/7\?/.test(url)) return ok({ full_path: 'platform' });
@@ -104,6 +113,7 @@ beforeEach(() => {
   projects = new Map();
   files = new Map();
   readmes = new Map();
+  mergeRequests = [];
   faults = [];
   tick = undefined;
   start();
@@ -277,6 +287,16 @@ describe('sync', () => {
     faults = [];
     untilDone();
     expect(mock.ctx.entities.list({ limit: 1 }).total).toBe(39);
+  });
+
+  it('removes nothing when a sign-in page answers in place of GitLab', () => {
+    project(1);
+    untilDone();
+    const request = mock.ctx.http.request;
+    mock.ctx.http.request = <T>() => ({ status: 200, body: '<html>Sign in</html>' as T, headers: {} });
+    expect(sync()).toMatchObject({ success: false, message: expect.stringContaining("GitLab's answer isn't what its API gives") });
+    mock.ctx.http.request = request;
+    expect(names()).toEqual(['gitlab-crawler:1']);
   });
 
   it('removes nothing when the group is suddenly empty', () => {
@@ -734,6 +754,195 @@ describe('handleWebhook', () => {
   });
 
   it('refuses another event', () => expect(send(1, 'push').status).toBe(400));
+});
+
+describe('handleRead', () => {
+  const waiting = (iid: number, in_: number, more: Record<string, unknown> = {}) => ({
+    iid, project_id: in_, title: `Change ${iid}`, description: 'long', draft: false, has_conflicts: false, merge_status: 'can_be_merged',
+    references: { full: `platform/p${in_}!${iid}` }, author: { username: 'kim', name: 'Kim' },
+    web_url: `${URL}/platform/p${in_}/-/merge_requests/${iid}`, created_at: '2026-12-01T08:00:00.000Z', updated_at: '2026-12-02T08:00:00.000Z', ...more,
+  });
+  const ask = (name: string, params?: Record<string, string>) => mock.ask(handleRead, name, params) as Promise<Record<string, unknown>>;
+
+  it('lists the open merge requests of the group, the longest waiting first', async () => {
+    mergeRequests = [waiting(3, 1), waiting(1, 2, { draft: true, has_conflicts: true, author: null })];
+    expect(await ask('open-merge-requests')).toEqual({
+      mergeRequests: [
+        { id: 'platform/p1!3', title: 'Change 3', author: 'kim', draft: false, conflicts: false, openedAt: '2026-12-01T08:00:00.000Z', updatedAt: '2026-12-02T08:00:00.000Z', url: `${URL}/platform/p1/-/merge_requests/3` },
+        { id: 'platform/p2!1', title: 'Change 1', author: null, draft: true, conflicts: true, openedAt: '2026-12-01T08:00:00.000Z', updatedAt: '2026-12-02T08:00:00.000Z', url: `${URL}/platform/p2/-/merge_requests/1` },
+      ],
+      more: false,
+    });
+  });
+
+  it("doesn't say there are no conflicts before GitLab has looked", async () => {
+    mergeRequests = ['unchecked', 'checking', 'cannot_be_merged_recheck', 'cannot_be_merged'].map((merge_status, i) => waiting(i, 1, { merge_status, has_conflicts: merge_status.startsWith('cannot') }));
+    expect((await ask('open-merge-requests')).mergeRequests).toMatchObject([{ conflicts: null }, { conflicts: null }, { conflicts: true }, { conflicts: true }]);
+  });
+
+  it('gives 50 and says when there are more', async () => {
+    mergeRequests = Array.from({ length: 51 }, (_, i) => waiting(i + 1, 1));
+    const answer = await ask('open-merge-requests');
+    expect(answer.mergeRequests).toHaveLength(50);
+    expect(answer.more).toBe(true);
+  });
+
+  it('asks for one project, and only for one the crawl put in the catalog', async () => {
+    project(1);
+    project(2);
+    sync();
+    mergeRequests = [waiting(3, 1), waiting(1, 2), waiting(9, 5)];
+    expect((await ask('open-merge-requests', { project: '2' })).mergeRequests).toMatchObject([{ id: 'platform/p2!1' }]);
+    expect((await ask('open-merge-requests', { project: 'gitlab-crawler:2' })).mergeRequests).toHaveLength(1);
+    const before = mock.httpRequests.length;
+    for (const wrong of ['5', '2/../5', 'platform/p2', '-1', '2.0', '1e0', 'other:2']) {
+      expect(await ask('open-merge-requests', { project: wrong })).toEqual({ error: `No project ${wrong} in the catalog. Use the number at the end of its Shoehorn id, as in gitlab-crawler:12` });
+    }
+    expect(mock.httpRequests.length).toBe(before);
+  });
+
+  it("doesn't ask another GitLab about a project of the last one", async () => {
+    project(1);
+    const wait = { error: "This GitLab group hasn't been crawled to the end yet. Ask without a project, or try again after the crawl" };
+    known.write(new Set([1]));
+    expect(await ask('open-merge-requests', { project: '1' })).toEqual(wait);
+    untilDone();
+    mergeRequests = [waiting(3, 1)];
+    expect((await ask('open-merge-requests', { project: '1' })).mergeRequests).toHaveLength(1);
+    mock.ctx.state.set('finished', { ...mock.ctx.state.get<object>('finished')!, source: `${URL}#8` });
+    const before = mock.httpRequests.length;
+    expect(await ask('open-merge-requests', { project: '1' })).toEqual(wait);
+    expect(mock.httpRequests.length).toBe(before);
+  });
+
+  it('says what is wrong when GitLab gives no list', async () => {
+    faults.push({ has: '/merge_requests', status: 401 });
+    expect(await ask('open-merge-requests')).toEqual({ error: 'GitLab refused the token. Set gitlab_token to one that works' });
+    start();
+    mock.ctx.http.request = () => { throw Object.assign(new Error('the answer is over 1 MB'), { code: 'RESPONSE_TOO_LARGE' }); };
+    expect(await ask('open-merge-requests')).toEqual({ error: "GitLab's answer was over 1 MB, even for 10 merge requests. Ask for one project" });
+    for (const code of ['UPSTREAM', 'PERMISSION_DENIED']) {
+      mock.ctx.http.request = () => { throw Object.assign(new Error(`no answer: ${code}`), { code }); };
+      expect(await ask('open-merge-requests')).toEqual({ error: `no answer: ${code}` });
+    }
+    mock = createMockCtx({ manifest });
+    (globalThis as { ctx?: AddonContext }).ctx = mock.ctx;
+    expect(await ask('open-merge-requests')).toEqual({ error: 'Set gitlab_url and group_id first' });
+  });
+
+  // 50 merge requests with long descriptions are more than an addon may get in one answer.
+  it('asks for fewer when 50 are too many', async () => {
+    project(1);
+    untilDone();
+    mergeRequests = Array.from({ length: 12 }, (_, i) => waiting(i + 1, 1));
+    const request = mock.ctx.http.request;
+    const tooLarge = (most: number) => <T,>(method: string, url: string, options?: object) => {
+      if (Number(/per_page=(\d+)/.exec(url)![1]) > most) throw Object.assign(new Error('the answer is over 1 MB'), { code: 'RESPONSE_TOO_LARGE' });
+      return request<T>(method, url, options);
+    };
+    mock.ctx.http.request = tooLarge(10);
+    for (const params of [undefined, { project: '1' }]) {
+      const answer = await ask('open-merge-requests', params);
+      expect(answer.mergeRequests).toHaveLength(10);
+      expect(answer.more).toBe(true);
+    }
+    mock.ctx.http.request = tooLarge(9);
+    expect(await ask('open-merge-requests', { project: '1' })).toEqual({ error: "GitLab's answer was over 1 MB, even for 10 merge requests" });
+  });
+
+  it("says it in words for who asks, not for the crawl", async () => {
+    project(1);
+    untilDone();
+    for (const [status, one, all] of [
+      [403, "GitLab doesn't let the token read the merge requests of project 1. They may be switched off there, or the token lacks read_api", "The token isn't allowed to read this. It needs read_api"],
+      [404, "GitLab has no project 1 any more, or the token can't see it", "GitLab has no such group, or the token can't see it"],
+      [429, 'GitLab asked for fewer requests. Ask again in a minute', 'GitLab asked for fewer requests. Ask again in a minute'],
+      [500, 'GitLab answered 500', 'GitLab answered 500'],
+    ] as const) {
+      faults = [{ has: '/merge_requests', status }];
+      const before = mock.httpRequests.length;
+      expect(await ask('open-merge-requests', { project: '1' })).toEqual({ error: one });
+      expect(await ask('open-merge-requests')).toEqual({ error: all });
+      expect(mock.httpRequests.length - before, 'GitLab is asked once each time').toBe(2);
+    }
+  });
+
+  it.each([['a page', '<html>Sign in</html>'], ['nothing', null], ['no list', {}]])('says so when GitLab answers 200 with %s', async (_, body) => {
+    mock.ctx.http.request = <T>() => ({ status: 200, body: body as T, headers: {} });
+    expect(await ask('open-merge-requests')).toEqual({ error: NOT_GITLAB });
+    const gitlab = new GitLab({ url: 'https://gitlab.corp.internal', group: '7' }, Date.now() + 10_000);
+    for (const call of [() => gitlab.project(1), () => gitlab.groupPath(), () => gitlab.projects(0, 1), () => gitlab.root({ id: 1 } as Project)]) expect(call).toThrow(NOT_GITLAB);
+    expect(() => gitlab.manyRoots([{ id: 1 } as Project])).toThrow("GitLab didn't give the files");
+  });
+
+  // The one who can mend it reads the addon's log, and doesn't see what somebody else was told.
+  it('logs what it could not answer, and nothing else', async () => {
+    const lines = (): string[] => mock.logs.filter(l => l.level === 'warn').map(l => l.message);
+    await ask('open-merge-requests');
+    await ask('open-merge-requests', { project: '77' });
+    expect(lines()).toEqual([]);
+    faults = [{ has: '/merge_requests', status: 401 }];
+    await ask('open-merge-requests');
+    expect(lines()).toEqual(['open-merge-requests: GitLab refused the token. Set gitlab_token to one that works']);
+  });
+
+  it('stops in time to answer itself', async () => {
+    let asked = {};
+    const request = mock.ctx.http.request;
+    mock.ctx.http.request = (method, url, options) => { asked = { ...options }; return request(method, url, options); };
+    const start = Date.now();
+    vi.spyOn(Date, 'now').mockReturnValueOnce(start).mockReturnValue(start + 9_000);
+    await ask('open-merge-requests').finally(() => vi.restoreAllMocks());
+    expect(asked).toMatchObject({ timeout: 3 });
+  });
+
+  it('throws what is a bug of its own', async () => {
+    mock.ctx.http.request = () => { throw new TypeError('x is not a function'); };
+    await expect(ask('open-merge-requests')).rejects.toThrow('x is not a function');
+  });
+
+  it('lists the projects the crawl skipped, without asking GitLab', async () => {
+    expect(await ask('skipped-projects')).toEqual({ crawledAt: null, skipped: [], crawling: null });
+    project(1);
+    faults.push({ has: '/projects/1/repository', status: 403 });
+    untilDone();
+    const before = mock.httpRequests.length;
+    expect(await ask('skipped-projects')).toEqual({ crawledAt: '2026-12-28T12:00:00.000Z', skipped: [{ project: 1, path: 'platform/p1', reason: "GitLab doesn't let the token read the files" }], crawling: null });
+    expect(mock.httpRequests.length).toBe(before);
+  });
+
+  it('keeps what the last crawl skipped apart from what the one that is going on did', async () => {
+    const refused = { project: 1, path: 'platform/p1', reason: "GitLab doesn't let the token read the files" };
+    project(1);
+    faults.push({ has: '/projects/1/repository', status: 403 });
+    untilDone();
+    const skipped = [{ project: 4, path: 'platform/p4', reason: 'GitLab answered 500' }];
+    saveCrawl({ source: 's', startedAt: '2026-12-28T12:05:00.000Z', after: 4, seen: 4, skipped, removing: false, removed: 0 });
+    expect(await ask('skipped-projects')).toEqual({
+      crawledAt: '2026-12-28T12:00:00.000Z', skipped: [refused], crawling: { startedAt: '2026-12-28T12:05:00.000Z', skipped },
+    });
+  });
+
+  // One value of ctx.state holds 64 KB, and a crawl that couldn't save its place would never end.
+  it('ends a crawl that skips projects with very long paths', async () => {
+    for (let id = 1; id <= 100; id++) project(id, { path_with_namespace: `platform/${'p'.repeat(700)}${id}` });
+    faults.push({ has: '/repository', status: 403 });
+    untilDone();
+    const { skipped } = (await ask('skipped-projects')) as { skipped: Array<{ project: number }> };
+    expect(skipped.length).toBeGreaterThan(30);
+    expect(skipped[0]!.project).toBe(1);
+  });
+
+  // A read gives up to 64 KB, and mock.ask refuses more as Shoehorn does.
+  it.each(['p', 'ö', '漢'])('leaves out the last ones of two lists that are too long together (%s)', async letter => {
+    const long = Array.from({ length: 100 }, (_, i) => ({ project: i, path: `platform/${'p'.repeat(200)}`, reason: letter.repeat(200) }));
+    ctx.state.set('finished', { source: 's', startedAt: 'a', finishedAt: 'b', projects: 100, removed: 0, skipped: long.slice(0, 60) });
+    saveCrawl({ source: 's', startedAt: 'c', after: 4, seen: 4, skipped: long.slice(0, 60), removing: false, removed: 0 });
+    const { skipped, crawling } = (await ask('skipped-projects')) as { skipped: unknown[]; crawling: { skipped: unknown[] } };
+    expect(skipped.length).toBeGreaterThan(20);
+    expect(skipped).toEqual(long.slice(0, skipped.length));
+    expect(crawling.skipped).toEqual(skipped);
+  });
 });
 
 describe('entities', () => {
