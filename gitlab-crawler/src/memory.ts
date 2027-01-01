@@ -39,6 +39,8 @@ export interface Finished {
 }
 
 export const MOST_SKIPPED_KEPT = 100;
+/** One value holds 64 KB, and a read's answer holds two such lists. */
+export const SKIPPED_BYTES = 30_000;
 
 // 64 KB of JSON holds about 6,000 ids. 5,000 leaves room.
 const IDS_PER_KEY = 5000;
@@ -71,6 +73,8 @@ export class IdList {
 export const known = new IdList('known');
 /** Projects this crawl met. */
 export const seen = new IdList('seen');
+/** Projects this crawl met whose README's copy stays: it was written, or GitLab didn't let us look. */
+export const withReadme = new IdList('readme');
 
 /** The crawl under way. One that a version before 0.2.0 started has no `removed`. */
 export function readCrawl(): Crawl | null {

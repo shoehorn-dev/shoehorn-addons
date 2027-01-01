@@ -21,13 +21,23 @@ const SOURCE = 'https://acme.atlassian.net PROJ';
 
 let mock: MockCtxResult;
 
+/** What Jira answers when it is asked for the project, and for the account. */
+let access = { project: 200, account: 200 };
+const isProject = (url: string): boolean => /\/rest\/api\/3\/project\/\w+$/.test(url);
+const isAccount = (url: string): boolean => url.endsWith('/rest/api/3/myself');
+const accessRequests = (): string[] => mock.httpRequests.map(r => r.url).filter(u => isProject(u) || isAccount(u));
+
 function installCtx(options: Omit<MockCtxOptions, 'manifest'> = configured): MockCtxResult {
   mock = createMockCtx({ manifest, ...options });
   (globalThis as { ctx?: AddonContext }).ctx = mock.ctx;
+  for (const status of [200, 401, 403, 404, 429, 503]) {
+    mock.mockHttpResponse((_, u) => (isProject(u) && access.project === status) || (isAccount(u) && access.account === status), { status, body: {}, headers: {} });
+  }
   return mock;
 }
 
 beforeEach(() => {
+  access = { project: 200, account: 200 };
   installCtx();
 });
 
@@ -114,12 +124,14 @@ describe('sync: one pass', () => {
     expect(url).toContain('fields=summary,status,issuetype,priority,assignee,updated,description');
   });
 
-  it('reads the API token from ctx.secrets', () => {
+  it('leaves the API token to Shoehorn, which sends it to Jira and nowhere else', () => {
     jiraHas([]);
 
     sync();
 
-    expect(mock.httpRequests[0]!.options?.headers?.Authorization).toBe('Basic ' + btoa('bot@acme.test:token-123'));
+    expect(mock.httpRequests[0]!.options?.secretHeaders).toEqual({ Authorization: { secret: 'jira_api_token', username: 'bot@acme.test' } });
+    expect(mock.httpRequests[0]!.options?.headers).toEqual({ Accept: 'application/json' });
+    expect(() => mock.ctx.secrets.get('jira_api_token')).toThrow();
   });
 
   it('follows the page tokens to the last page', () => {
@@ -288,7 +300,7 @@ describe('sync: cleaning up', () => {
     expect(result.message).toBe('Synced 2 issues and removed 2 that are no longer in Jira.');
   });
 
-  it('finds its own entities past the first page of the catalog', () => {
+  it('finds its own entities in a large catalog', () => {
     const others = Array.from({ length: LIMITS.entityListMax + 20 }, (_, i) => ({
       serviceId: `svc-${String(i).padStart(4, '0')}`, name: `A service ${String(i).padStart(4, '0')}`, type: 'component' as const,
     }));
@@ -298,7 +310,7 @@ describe('sync: cleaning up', () => {
     sync();
 
     expect(deleted()).toEqual(['jira-sync:proj-9']);
-    expect(mock.entityOps.filter(op => op.op === 'list').length).toBeGreaterThan(1);
+    expect(mock.entityOps.filter(op => op.op === 'list'), 'the rest of the catalog is never read').toEqual([]);
   });
 
   it('remembers every issue of a long pass, in more than one state key', () => {
@@ -339,71 +351,67 @@ describe('sync: cleaning up', () => {
     expect(deleted()).toEqual(['jira-sync:proj-8']);
   });
 
-  // --- A catalog one run can't get through ---
+  // --- More entities than one run gets through ---
 
-  /** A catalog of 450 other components and five of this addon's whose issues are gone, one on each page. */
-  function largeCatalog(): { serviceId: string; name: string; type: 'component' }[] {
-    const others = Array.from({ length: 450 }, (_, i) => ({
-      serviceId: `svc-${String(i).padStart(4, '0')}`, name: `A service ${String(i).padStart(4, '0')}`, type: 'component' as const,
-    }));
-    // The list is in the order of the names: these sort right after services 50, 150, 250, 350 and 449.
-    const gone = [50, 150, 250, 350, 449].map((after, i) => ({
-      serviceId: `jira-sync:proj-90${i + 1}`, name: `A service ${String(after).padStart(4, '0')} gone`, type: 'component' as const,
-    }));
-    return [...others, ...gone];
-  }
-  /** Makes every listing of the catalog take this long, as a large one does. */
-  function listingTakes(ms: number): void {
-    const list = mock.ctx.entities.list.bind(mock.ctx.entities);
-    mock.ctx.entities.list = filter => {
-      const page = list(filter);
-      vi.advanceTimersByTime(ms);
-      return page;
+  /** A pass that has read 450 issues, all in the catalog, with five entities among them whose issues are gone. */
+  function largeProject(): Omit<MockCtxOptions, 'manifest'> {
+    const keys = Array.from({ length: 450 }, (_, i) => `proj-${1000 + i}`);
+    const gone = [1050, 1150, 1250, 1350, 1449].map(n => `proj-${n}-gone`);
+    return {
+      ...configured,
+      entities: [...keys, ...gone].map(key => ({ serviceId: `jira-sync:${key}`, name: key, type: 'component' as const })),
+      state: { pass: { phase: 'clean', size: 100, source: SOURCE, chunks: 1, synced: 450 }, 'seen:0': keys },
     };
   }
-  const listedAt = (): number[] => mock.entityOps.filter(op => op.op === 'list').map(op => (op.args as { offset?: number }).offset ?? 0);
+  /** Makes every listing take this long. */
+  function listingTakes(ms: number): void {
+    const listMine = mock.ctx.entities.listMine.bind(mock.ctx.entities);
+    mock.ctx.entities.listMine = asked => {
+      const answer = listMine(asked);
+      vi.advanceTimersByTime(ms);
+      return answer;
+    };
+  }
+  const listedAfter = (): Array<string | undefined> =>
+    mock.entityOps.filter(op => op.op === 'listMine').map(op => (op.args as { after?: string }).after?.replace('jira-sync:', ''));
 
-  it('goes on with the cleaning where the last run stopped, and gets through a catalog one run cannot', () => {
-    installCtx({ ...configured, entities: largeCatalog() });
+  it('goes on with the cleaning where the last run stopped', () => {
+    installCtx(largeProject());
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-12-26T10:00:00Z'));
-    jiraHas([issue('PROJ-1')]);
+    jiraHas([issue('PROJ-1000')]);
     listingTakes(8_000); // a run lists three pages before its time for new work is up
 
     const first = sync();
 
-    expect(first).toMatchObject({ success: true, itemsSynced: 1 });
-    expect(first.message).toBe('Synced 1 issue. Removing the issues that are gone from Jira goes on in the next run.');
-    // Each page is cleaned before the next is listed, and a delete moves the rest of the list up
-    // by one: the next page starts that much earlier. The third page was listed when the time
-    // ran out, so nothing of it is deleted and the next run lists it again.
-    expect(listedAt()).toEqual([0, 99, 198]);
-    expect(deleted()).toEqual(['jira-sync:proj-901', 'jira-sync:proj-902']);
-    expect(mock.ctx.state.get('pass')).toMatchObject({ phase: 'clean', cleanAt: 198, removed: 2 });
+    expect(first).toMatchObject({ success: true, itemsSynced: 0 });
+    expect(first.message).toBe('Synced 450 issues. Removing the issues that are gone from Jira goes on in the next run.');
+    // The third page was listed when the time ran out: the run stops at the first entity on it that has to go.
+    expect(listedAfter()).toEqual([undefined, 'proj-1098', 'proj-1197']);
+    expect(deleted()).toEqual(['jira-sync:proj-1050-gone', 'jira-sync:proj-1150-gone']);
+    expect(mock.ctx.state.get('pass')).toMatchObject({ phase: 'clean', cleanAfter: 'jira-sync:proj-1250', removed: 2 });
 
     vi.setSystemTime(new Date('2026-12-26T10:05:00Z'));
     const second = sync();
 
-    // It goes on at the third page. Starting at the first page again, it would stop at the third
-    // every run and never finish, and the addon would never ask Jira for anything again.
-    expect(listedAt().slice(3)).toEqual([198, 297, 396]);
-    expect(deleted().slice(2)).toEqual(['jira-sync:proj-903', 'jira-sync:proj-904']);
-    expect(second.message).toBe('Synced 1 issue. Removing the issues that are gone from Jira goes on in the next run.');
-    expect(mock.ctx.state.get('pass')).toMatchObject({ phase: 'clean', cleanAt: 396, removed: 4 });
+    expect(listedAfter().slice(3)).toEqual(['proj-1250', 'proj-1349', 'proj-1448']);
+    expect(deleted().slice(2)).toEqual(['jira-sync:proj-1250-gone', 'jira-sync:proj-1350-gone']);
+    expect(second.message).toBe('Synced 450 issues. Removing the issues that are gone from Jira goes on in the next run.');
+    expect(mock.ctx.state.get('pass')).toMatchObject({ phase: 'clean', cleanAfter: 'jira-sync:proj-1449', removed: 4 });
 
     vi.setSystemTime(new Date('2026-12-26T10:10:00Z'));
     const third = sync();
 
-    expect(listedAt().slice(6)).toEqual([396]);
-    expect(deleted().slice(4)).toEqual(['jira-sync:proj-905']);
-    expect(third).toMatchObject({ success: true, itemsSynced: 0, message: 'Synced 1 issue and removed 5 that are no longer in Jira.' });
+    expect(listedAfter().slice(6)).toEqual(['proj-1449']);
+    expect(deleted().slice(4)).toEqual(['jira-sync:proj-1449-gone']);
+    expect(third).toMatchObject({ success: true, itemsSynced: 0, message: 'Synced 450 issues and removed 5 that are no longer in Jira.' });
     expect(mock.ctx.state.get('pass')).toBeNull();
-    expect(passRequests(), 'the cleaning asks Jira for nothing').toHaveLength(1);
+    expect(passRequests(), 'the cleaning asks Jira for nothing').toHaveLength(0);
 
     // The pass is over: the next run reads Jira again.
     vi.setSystemTime(new Date('2026-12-26T10:15:00Z'));
     sync();
-    expect(passRequests()).toHaveLength(2);
+    expect(passRequests()).toHaveLength(1);
   });
 
   it('keeps its place when the time runs out in the middle of a page', () => {
@@ -427,8 +435,7 @@ describe('sync: cleaning up', () => {
 
     expect(first.message).toBe('Synced 1 issue. Removing the issues that are gone from Jira goes on in the next run.');
     expect(deleted()).toEqual(['jira-sync:proj-7', 'jira-sync:proj-8']);
-    // The page is listed again next run: what was deleted from it is gone, and the rest is still there.
-    expect(mock.ctx.state.get('pass')).toMatchObject({ phase: 'clean', cleanAt: 0, removed: 2 });
+    expect(mock.ctx.state.get('pass')).toMatchObject({ phase: 'clean', cleanAfter: 'jira-sync:proj-8', removed: 2 });
 
     vi.setSystemTime(new Date('2026-12-26T10:05:00Z'));
     expect(sync()).toMatchObject({ success: true, message: 'Synced 1 issue and removed 3 that are no longer in Jira.' });
@@ -436,22 +443,21 @@ describe('sync: cleaning up', () => {
   });
 
   it('keeps its place when it is out of calls for this run', () => {
-    installCtx({ ...configured, entities: largeCatalog() });
-    jiraHas([issue('PROJ-1')]);
-    const list = mock.ctx.entities.list.bind(mock.ctx.entities);
+    installCtx(largeProject());
+    const listMine = mock.ctx.entities.listMine.bind(mock.ctx.entities);
     let calls = 0;
-    mock.ctx.entities.list = filter => {
+    mock.ctx.entities.listMine = asked => {
       calls += 1;
       if (calls === 3) throw Object.assign(new Error('ctx.entities: the next call is after the run ends'), { code: ErrorCode.RATE_LIMITED });
-      return list(filter);
+      return listMine(asked);
     };
 
     const first = sync();
 
-    expect(first).toMatchObject({ success: true, message: 'Synced 1 issue. Removing the issues that are gone from Jira goes on in the next run.' });
-    expect(mock.ctx.state.get('pass')).toMatchObject({ phase: 'clean', cleanAt: 198, removed: 2 });
+    expect(first).toMatchObject({ success: true, message: 'Synced 450 issues. Removing the issues that are gone from Jira goes on in the next run.' });
+    expect(mock.ctx.state.get('pass')).toMatchObject({ phase: 'clean', cleanAfter: 'jira-sync:proj-1197', removed: 2 });
 
-    expect(sync()).toMatchObject({ success: true, message: 'Synced 1 issue and removed 5 that are no longer in Jira.' });
+    expect(sync()).toMatchObject({ success: true, message: 'Synced 450 issues and removed 5 that are no longer in Jira.' });
     expect(deleted()).toHaveLength(5);
   });
 
@@ -483,7 +489,7 @@ describe('sync: cleaning up', () => {
     // The entity whose delete was refused is not removed, and isn't counted as removed.
     expect(first).toMatchObject({ success: true, message: 'Synced 1 issue. Removing the issues that are gone from Jira goes on in the next run.' });
     expect(mock.ctx.entities.get('jira-sync:proj-8').entity).not.toBeNull();
-    expect(mock.ctx.state.get('pass')).toMatchObject({ phase: 'clean', cleanAt: 0, removed: 1 });
+    expect(mock.ctx.state.get('pass')).toMatchObject({ phase: 'clean', cleanAfter: 'jira-sync:proj-7', removed: 1 });
 
     expect(sync()).toMatchObject({ success: true, message: 'Synced 1 issue and removed 3 that are no longer in Jira.' });
     // What is left: the issue Jira still has, and what was never the addon's.
@@ -500,7 +506,7 @@ describe('sync: cleaning up', () => {
     // It is Shoehorn's failure: reported, and never thrown as a crash of the addon.
     expect(first).toMatchObject({ success: false, message: 'Shoehorn failed during the sync: delete entity failed. The next run tries again.' });
     expect(mock.ctx.entities.get('jira-sync:proj-8').entity).not.toBeNull();
-    expect(mock.ctx.state.get('pass')).toMatchObject({ phase: 'clean', cleanAt: 0, removed: 1 });
+    expect(mock.ctx.state.get('pass')).toMatchObject({ phase: 'clean', cleanAfter: 'jira-sync:proj-7', removed: 1 });
 
     expect(sync()).toMatchObject({ success: true, message: 'Synced 1 issue and removed 3 that are no longer in Jira.' });
     expect(deleted().filter(id => id === 'jira-sync:proj-7')).toHaveLength(1);
@@ -516,10 +522,10 @@ describe('sync: cleaning up', () => {
       if (cleaning && key === 'pass') throw Object.assign(new Error('state write failed'), { code: ErrorCode.INTERNAL });
       set(key, value);
     };
-    const list = mock.ctx.entities.list.bind(mock.ctx.entities);
-    mock.ctx.entities.list = filter => {
+    const listMine = mock.ctx.entities.listMine.bind(mock.ctx.entities);
+    mock.ctx.entities.listMine = page => {
       cleaning = true;
-      return list(filter);
+      return listMine(page);
     };
 
     expect(sync()).toMatchObject({ success: false, message: 'Shoehorn failed during the sync: delete entity failed. The next run tries again.' });
@@ -541,7 +547,7 @@ describe('sync: cleaning up', () => {
     expect(first).toMatchObject({ success: true, itemsSynced: 1 });
     expect(first.message).toBe('Synced 1 issue. Removing the issues that are gone from Jira goes on in the next run.');
     expect(deleted()).toEqual([]);
-    expect(mock.entityOps.filter(op => op.op === 'list'), "with no time left it doesn't start on the catalog").toEqual([]);
+    expect(mock.entityOps.filter(op => op.op === 'listMine'), "with no time left it doesn't start on the catalog").toEqual([]);
     expect(mock.ctx.state.get('pass')).toMatchObject({ phase: 'clean' });
 
     const second = sync();
@@ -551,12 +557,193 @@ describe('sync: cleaning up', () => {
     expect(passRequests()).toHaveLength(1);
   });
 
-  it('removes everything it wrote when the project has no issues left', () => {
+  // Jira answers a search with 200 and an empty last page when it doesn't accept the token, on the
+  // first page and on a later one. Seen on Jira Cloud on 2026-12-30.
+  describe('when the account loses access', () => {
+    const twoIssues = [
+      { serviceId: 'jira-sync:proj-1', name: 'PROJ-1', type: 'component' as const },
+      { serviceId: 'jira-sync:proj-2', name: 'PROJ-2', type: 'component' as const },
+    ];
+    const badToken = "Jira doesn't accept the email and the API token, so nothing was removed. Check both in the addon's settings.";
+    const noProject = "Jira has no project PROJ that this account can see, so nothing was removed. Check the project key and what the account may see.";
+
+    it.each([
+      ['the token stops working', { project: 404, account: 401 }, badToken],
+      ['the account is refused', { project: 403, account: 403 }, badToken],
+      // Jira answers a wrong token as it answers a visitor, who may see a public project.
+      ['the token stops working on a public project', { project: 200, account: 401 }, badToken],
+      ['the project is hidden from the account', { project: 404, account: 200 }, noProject],
+    ])('keeps every entity when %s between two pages', (_, now, message) => {
+      installCtx({ ...configured, entities: twoIssues });
+      jiraHas([issue('PROJ-1')], []);
+      access = now;
+
+      expect(sync()).toMatchObject({ success: false, itemsSynced: 1, message });
+      expect(deleted()).toEqual([]);
+      expect(mock.ctx.state.get('pass'), 'what this pass saw is no good').toBeNull();
+    });
+
+    it('fails a first sync with a wrong token, which has nothing to compare with', () => {
+      jiraHas([]);
+      access = { project: 404, account: 401 };
+
+      expect(sync()).toMatchObject({ success: false, itemsSynced: 0, message: badToken });
+    });
+
+    it('asks once a pass, also when the cleaning takes several runs', () => {
+      installCtx({ ...configured, entities: twoIssues });
+      jiraHas([issue('PROJ-1')]);
+      const remove = mock.ctx.entities.delete.bind(mock.ctx.entities);
+      let refused = false;
+      mock.ctx.entities.delete = id => {
+        if (!refused) {
+          refused = true;
+          throw Object.assign(new Error('out of calls'), { code: ErrorCode.RATE_LIMITED });
+        }
+        return remove(id);
+      };
+
+      sync();
+      sync();
+
+      expect(deleted()).toEqual(['jira-sync:proj-2']);
+      expect(accessRequests()).toEqual(['https://acme.atlassian.net/rest/api/3/myself', 'https://acme.atlassian.net/rest/api/3/project/PROJ']);
+    });
+
+    it.each([
+      ['the project', { project: 503, account: 200 }, 'Jira answered 503.'],
+      ['the account', { project: 404, account: 429 }, 'Jira answered 429.'],
+    ])('blames nobody and reads the last page again when Jira cannot say about %s', (_, now, message) => {
+      installCtx({ ...configured, entities: twoIssues });
+      jiraHas([issue('PROJ-1')], [issue('PROJ-3')]);
+      access = now;
+
+      expect(sync()).toMatchObject({ success: false, message });
+      expect(deleted()).toEqual([]);
+
+      access = { project: 200, account: 200 };
+      expect(sync()).toMatchObject({ success: true, message: 'Synced 2 issues and removed 1 that is no longer in Jira.' });
+      expect(passRequests().map(u => param(u, 'nextPageToken')), 'the first page is not read twice').toEqual([null, 'token-1', 'token-1']);
+    });
+
+    // The empty last page may be the lost access itself. What it hid must not be taken for gone
+    // when somebody has put the token right before Jira could be asked.
+    it('never cleans up on the word of a last page it could not confirm', () => {
+      installCtx({ ...configured, entities: twoIssues });
+      let tokenWorks = false;
+      mock.mockHttpResponse((m, u) => m === 'GET' && tokenWorks && isPassPage(u, 'token-1'), page([issue('PROJ-2')]));
+      jiraHas([issue('PROJ-1')], []);
+      access = { project: 503, account: 503 };
+      expect(sync()).toMatchObject({ success: false });
+
+      // The token works again, and now the last page has the issue it hid.
+      tokenWorks = true;
+      access = { project: 200, account: 200 };
+
+      expect(sync()).toMatchObject({ success: true, message: 'Synced 2 issues.' });
+      expect(deleted()).toEqual([]);
+    });
+
+    it('reads the last page again when the run had no time left to ask', () => {
+      vi.useFakeTimers();
+      installCtx({ ...configured, entities: twoIssues });
+      jiraHas([issue('PROJ-1')]);
+      const write = mock.ctx.entities.upsertMany.bind(mock.ctx.entities);
+      mock.ctx.entities.upsertMany = entities => {
+        vi.advanceTimersByTime((LIMITS.syncSeconds - 2) * 1000);
+        return write(entities);
+      };
+
+      expect(sync()).toMatchObject({ success: true, message: 'Synced 1 issue so far. The pass goes on in the next run.' });
+      expect(accessRequests()).toEqual([]);
+      expect(deleted()).toEqual([]);
+
+      mock.ctx.entities.upsertMany = write;
+      expect(sync()).toMatchObject({ success: true, message: 'Synced 1 issue and removed 1 that is no longer in Jira.' });
+    });
+
+    it('leaves the widget its issues, and says how old they are', () => {
+      vi.useFakeTimers({ now: new Date('2027-01-10T08:00:00Z') });
+      jiraHas([issue('PROJ-1')]);
+      sync();
+      vi.setSystemTime(new Date('2027-01-10T09:00:00Z'));
+      const saved = mock.ctx.state.get('recent');
+      installCtx(configured);
+      mock.ctx.state.set('recent', saved);
+      jiraHas([]);
+      access = { project: 404, account: 401 };
+
+      expect(sync()).toMatchObject({ success: false, message: badToken });
+
+      const answer = handleRoute({ method: 'GET', path: '/issues' } as Parameters<typeof handleRoute>[0]);
+      expect(answer.body).toMatchObject({ total: 1, syncedAt: '2027-01-10T08:00:00.000Z' });
+    });
+  });
+
+  it('shows no issues, and when it looked, for a project that is empty', () => {
+    vi.useFakeTimers({ now: new Date('2027-01-10T08:00:00Z') });
+    jiraHas([]);
+
+    expect(sync()).toMatchObject({ success: true });
+
+    const answer = handleRoute({ method: 'GET', path: '/issues' } as Parameters<typeof handleRoute>[0]);
+    expect(answer.body).toEqual({ issues: [], total: 0, syncedAt: '2027-01-10T08:00:00.000Z' });
+  });
+
+  it('goes on writing, removes nothing and says why when a project has more issues than it can remember', () => {
+    const most = (LIMITS.stateKeys - 2) * 2000;
+    installCtx({ ...configured, entities: [{ serviceId: 'jira-sync:proj-gone', name: 'PROJ-GONE', type: 'component' }] });
+    jiraHas([], [issue('PROJ-900001')], [issue('PROJ-900002')]);
+    // The last chunk is full: everything before it is as a long pass leaves it.
+    mock.ctx.state.set('pass', { phase: 'fetch', source: SOURCE, token: 'token-1', size: 100, chunks: LIMITS.stateKeys - 2, synced: most });
+    mock.ctx.state.set('recent', { syncedAt: '2027-01-10T08:00:00.000Z', issues: [] });
+    for (let i = 0; i < LIMITS.stateKeys - 2; i++) mock.ctx.state.set('seen:' + i, i === LIMITS.stateKeys - 3 ? Array.from({ length: 2000 }, (_, n) => 'proj-' + n) : ['proj-x']);
+
+    expect(sync()).toMatchObject({
+      success: false,
+      itemsSynced: 2,
+      message: 'PROJ has more than 196000 issues, which is more than this addon can compare with the catalog. Synced 196002 issues and removed nothing.',
+    });
+    expect(deleted()).toEqual([]);
+    expect(mock.ctx.state.get('pass'), 'the next run starts a new pass').toBeNull();
+    expect(mock.ctx.state.get('seen:0')).toBeNull();
+  });
+
+  it('removes nothing when Jira lists no issues at all, says so, and reads Jira again next time', () => {
     installCtx({ ...configured, entities: [{ serviceId: 'jira-sync:proj-1', name: 'PROJ-1: was here', type: 'component' }] });
     jiraHas([]);
 
-    expect(sync()).toMatchObject({ success: true, itemsSynced: 0, message: 'Synced 0 issues and removed 1 that is no longer in Jira.' });
-    expect(deleted()).toEqual(['jira-sync:proj-1']);
+    for (const run of [1, 2]) {
+      expect(sync()).toMatchObject({
+        success: false,
+        itemsSynced: 0,
+        message: 'Jira lists no issues in PROJ, and the catalog has issues from before. Nothing was removed: check the project and what the Jira account may see. If the project really is empty, uninstall the addon to remove them.',
+      });
+      expect(deleted()).toEqual([]);
+      expect(mock.ctx.state.get('pass')).toBeNull();
+      expect(passRequests()).toHaveLength(run);
+    }
+  });
+
+  it('syncs an empty project when it has written nothing yet, whatever else the catalog holds', () => {
+    installCtx({ ...configured, entities: [{ serviceId: 'payments-api', name: 'Payments API', type: 'component' }] });
+    jiraHas([]);
+
+    expect(sync()).toMatchObject({ success: true, itemsSynced: 0, message: 'Synced 0 issues.' });
+  });
+
+  it('pauses when it is out of calls before it knows whether an empty answer can be true', () => {
+    installCtx({ ...configured, entities: [{ serviceId: 'jira-sync:proj-1', name: 'PROJ-1: was here', type: 'component' }] });
+    jiraHas([]);
+    const listMine = mock.ctx.entities.listMine.bind(mock.ctx.entities);
+    mock.ctx.entities.listMine = () => {
+      throw Object.assign(new Error('ctx.entities: the next call is after the run ends'), { code: ErrorCode.RATE_LIMITED });
+    };
+
+    expect(sync()).toMatchObject({ success: true });
+    mock.ctx.entities.listMine = listMine;
+    expect(sync()).toMatchObject({ success: false });
+    expect(deleted()).toEqual([]);
   });
 });
 
@@ -857,7 +1044,8 @@ describe('sync: a page that fails', () => {
     sync();
 
     // Three seconds before Shoehorn ends the run at LIMITS.syncSeconds: enough to save the place and report.
-    expect(timeouts()).toEqual([LIMITS.syncSeconds - 3, LIMITS.syncSeconds - 3, LIMITS.syncSeconds - 3 - 11]);
+    const late = LIMITS.syncSeconds - 3 - 11;
+    expect(timeouts()).toEqual([LIMITS.syncSeconds - 3, LIMITS.syncSeconds - 3, late, late, late]);
   });
 });
 
@@ -962,6 +1150,12 @@ describe('sync: saying what went wrong', () => {
     expect(result.itemsSynced).toBe(2);
     expect(result.errors).toHaveLength(1);
     expect(result.errors![0]).toMatch(/^jira-sync:proj 2: /);
+  });
+
+  it('fails a run in which Shoehorn refused every issue', () => {
+    jiraHas([{ key: 'PROJ 2', fields: { summary: 'A key that makes no id' } }]);
+
+    expect(sync()).toMatchObject({ success: false, itemsSynced: 0, message: 'Synced 0 issues.', errors: [expect.stringMatching(/^jira-sync:proj 2: /)] });
   });
 
   // A refusal is Jira's to explain only when the call was a request to Jira. The same codes come
@@ -1071,6 +1265,7 @@ describe('sync: saying what went wrong', () => {
       { level: 'debug', message: 'Jira search', fields: { order: 'ORDER BY updated DESC', maxResults: 50, firstPage: true } },
       { level: 'debug', message: 'Jira search', fields: { order: 'ORDER BY key ASC', maxResults: 100, firstPage: true } },
       { level: 'debug', message: 'Jira search', fields: { order: 'ORDER BY key ASC', maxResults: 100, firstPage: false } },
+      { level: 'debug', message: 'Jira access' },
     ]);
     const all = JSON.stringify(mock.logs);
     for (const never of ['rest/api', 'jql', 'nextPageToken', 'token-1', 'acme.atlassian.net', 'bot@acme.test']) {
@@ -1211,7 +1406,7 @@ describe('handleRoute', () => {
   it('GET /issues shows the most recently updated issues, at most 50', () => {
     const recent = Array.from({ length: 60 }, (_, i) => issue(`PROJ-${900 - i}`));
     mock.mockHttpResponse((m, u) => m === 'GET' && isRecent(u), page(recent.slice(0, 50)));
-    mock.mockHttpResponse((m, u) => m === 'GET' && isPassPage(u), page([]));
+    mock.mockHttpResponse((m, u) => m === 'GET' && isPassPage(u), page([issue('PROJ-900')]));
 
     sync();
 

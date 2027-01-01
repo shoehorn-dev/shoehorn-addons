@@ -5,7 +5,7 @@
   "metadata": {
     "slug": "jira-sync",
     "name": "Jira Sync",
-    "version": "0.2.0",
+    "version": "0.3.0",
     "description": "Syncs Jira issues into the Shoehorn catalog. Fetches issues via Jira REST API and creates catalog entities with links back to Jira.",
     "author": {
       "name": "Shoehorn Team"
@@ -55,7 +55,8 @@
       "jira_api_token": {
         "label": "Jira API Token",
         "type": "secret",
-        "required": true
+        "required": true,
+        "hosts": ["*.atlassian.net"]
       },
       "jira_project": {
         "label": "Jira Project Key",

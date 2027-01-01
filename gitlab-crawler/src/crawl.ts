@@ -1,8 +1,9 @@
 /** The crawl: one group, over as many runs as it takes. */
 import { ErrorCode, LIMITS, isAddonError, type AddonEntityInput, type SyncResult } from '@shoehorn-dev/addon-sdk/backend';
-import { entityId, toEntity } from './entity.js';
-import { GitLab, GitLabRefused, isDeleted, NOT_ALLOWED, type Project, type Settings } from './gitlab.js';
-import { type Crawl, known, MOST_SKIPPED_KEPT, readCrawl, saveCrawl, seen, type Finished } from './memory.js';
+import { entityId, fitting, toEntity } from './entity.js';
+import { GitLab, GitLabRefused, isDeleted, NOT_ALLOWED, sourceOf, type Project, type Root, type Settings } from './gitlab.js';
+import { type Crawl, known, MOST_SKIPPED_KEPT, SKIPPED_BYTES, readCrawl, saveCrawl, seen, withReadme, type Finished } from './memory.js';
+import { readReadme, removeOtherReadmes, removeReadme, writeReadmes } from './readme.js';
 
 const PAGE = 25;
 // What a run keeps back for its last write and its answer.
@@ -12,8 +13,12 @@ const SPARE_MS = 6000;
 const MOST_FAILED_IN_A_ROW = 3;
 const REMOVED_AT_A_TIME = 50;
 
-/** A project as read. Without an entity it is deleted, or its files couldn't be read and what the catalog has stays. */
-type Read = { project: Project; entity: AddonEntityInput | null; deleted?: boolean };
+/**
+ * A project as read. Without an entity it is deleted, or its files couldn't be read and what the
+ * catalog has stays. The same goes for a README that isn't set; `null` is a project without one, or
+ * with one that is too large.
+ */
+type Read = { project: Project; entity: AddonEntityInput | null; readme?: string | null; deleted?: boolean };
 
 /** Why a run stopped before the crawl was done. */
 type Stop = {
@@ -25,7 +30,7 @@ type Stop = {
 
 function whyStopped(e: unknown): Stop {
   if (e instanceof GitLabRefused) {
-    const gitlabFailed = e.status < 500 ? undefined : [502, 503, 504].includes(e.status) ? 'all' : 'one';
+    const gitlabFailed = e.stopsAll ? undefined : [502, 503, 504].includes(e.status) ? 'all' : 'one';
     return { failed: true, message: e.message, gitlabFailed };
   }
   if (isAddonError(e)) {
@@ -37,7 +42,8 @@ function whyStopped(e: unknown): Stop {
 }
 
 function skip(crawl: Crawl, project: Project, reason: string): void {
-  if (crawl.skipped.length < MOST_SKIPPED_KEPT) crawl.skipped.push({ project: project.id, path: project.path_with_namespace, reason });
+  const all = [...crawl.skipped, { project: project.id, path: project.path_with_namespace, reason }];
+  crawl.skipped = fitting(all.slice(0, MOST_SKIPPED_KEPT), SKIPPED_BYTES);
   ctx.log.warn('project skipped', { project: project.id, path: project.path_with_namespace, reason });
 }
 
@@ -50,14 +56,14 @@ function ask<T>(request: () => T): { value: T } | Stop {
   }
 }
 
-/** The files of a page in one request. What it doesn't give, the crawl asks for project by project. */
-function filesOfPage(gitlab: GitLab, crawl: Crawl, page: Project[], timeUp: () => Stop | null): Map<number, string[] | null> | Stop {
-  const none = new Map<number, string[] | null>();
+/** The files and READMEs of a page in one request. What it doesn't give, the crawl asks for project by project. */
+function filesOfPage(gitlab: GitLab, crawl: Crawl, page: Project[], timeUp: () => Stop | null): Map<number, Root | null> | Stop {
+  const none = new Map<number, Root | null>();
   if (page[0]!.id <= (crawl.oneByOneTo ?? 0)) return none;
   try {
-    return gitlab.manyRootFiles(page);
+    return gitlab.manyRoots(page);
   } catch (e) {
-    const stops = e instanceof GitLabRefused ? [0, 401, 429].includes(e.status)
+    const stops = e instanceof GitLabRefused ? e.stopsAll
       : !isAddonError(e) || e.code === ErrorCode.RATE_LIMITED || e.code === ErrorCode.PERMISSION_DENIED;
     if (stops) return whyStopped(e);
     // With little time left it may just have been cut short: the next run tries the page again.
@@ -73,12 +79,13 @@ function filesOfPage(gitlab: GitLab, crawl: Crawl, page: Project[], timeUp: () =
 export function crawlOn(settings: Settings, started = Date.now()): SyncResult {
   const deadline = started + LIMITS.syncSeconds * 1000 - SPARE_MS;
   const gitlab = new GitLab(settings, deadline);
-  const source = `${settings.url}#${settings.group}`;
+  const source = sourceOf(settings);
 
   let crawl = readCrawl();
   if (crawl === null || crawl.source !== source) {
     crawl = { source, startedAt: new Date(started).toISOString(), after: 0, seen: 0, skipped: [], removing: false, removed: 0 };
     seen.write(new Set());
+    withReadme.write(new Set());
     saveCrawl(crawl);
   }
 
@@ -118,11 +125,30 @@ export function crawlOn(settings: Settings, started = Date.now()): SyncResult {
         batch.push({ project, entity: null, deleted: true });
         continue;
       }
-      const files = listed !== undefined ? { value: listed } : ask(() => gitlab.rootFiles(project));
+      const files = listed !== undefined ? { value: listed } : ask(() => gitlab.root(project));
       if ('value' in files) {
         failedInARow = 0;
-        batch.push({ project, entity: files.value === null ? null : toEntity(project, files.value) });
-        if (files.value === null) skip(crawl, project, NOT_ALLOWED);
+        if (files.value === null) {
+          batch.push({ project, entity: null });
+          skip(crawl, project, NOT_ALLOWED);
+          continue;
+        }
+        let { readme } = files.value;
+        if (readme === undefined) {
+          stop = timeUp();
+          if (stop !== null) break;
+          const asked = ask(() => readReadme(gitlab, project));
+          if ('value' in asked) {
+            readme = asked.value.text;
+            if (asked.value.refused) skip(crawl, project, asked.value.refused.reason);
+          } else {
+            // Cut short by the end of the run: the next one starts with this project.
+            stop = asked.gitlabFailed === undefined ? asked : timeUp();
+            if (stop !== null) break;
+            skip(crawl, project, `README: ${asked.message}`);
+          }
+        }
+        batch.push({ project, entity: toEntity(project, files.value.names), readme });
         continue;
       }
       const again = crawl.stuckOn === project.id;
@@ -166,6 +192,7 @@ function keep(crawl: Crawl, batch: Read[]): number {
     if (f.code === ErrorCode.INTERNAL) throw new Error(`Shoehorn didn't store ${f.serviceId}: ${f.error}`);
     skip(crawl, wanted[f.index]!.project, f.error);
   }
+  keepReadmes(crawl, alive);
   seen.write(new Set([...seen.read(), ...ids]));
   crawl.after = batch[batch.length - 1]!.project.id;
   crawl.seen += ids.length;
@@ -173,26 +200,35 @@ function keep(crawl: Crawl, batch: Read[]): number {
   return result.created + result.updated;
 }
 
+/** Write the READMEs. The copy of one that Shoehorn refuses is old, so it goes with those of projects without one. */
+function keepReadmes(crawl: Crawl, alive: Read[]): void {
+  const { refused } = writeReadmes(alive.flatMap(({ project, readme }) => (typeof readme === 'string' ? [{ project, text: readme }] : [])));
+  for (const { project, reason } of refused) skip(crawl, project, reason);
+  const gone = new Set(refused.map(r => r.project.id));
+  const stay = alive.filter(({ project, readme }) => readme !== null && !gone.has(project.id)).map(r => r.project.id);
+  if (stay.length > 0) withReadme.write(new Set([...withReadme.read(), ...stay]));
+}
+
 /** Remove what the crawl didn't meet, over as many runs as it takes. */
 function removeGone(crawl: Crawl, deadline: number): SyncResult {
   const met = seen.read();
   const left = known.read();
   const gone = [...left].filter(id => !met.has(id));
+  const timeUp = (): SyncResult => ({ success: true, message: `Crawled ${crawl.seen} projects, removed ${crawl.removed} so far: the time for this run is used up` });
   while (gone.length > 0) {
     let removed = 0;
     while (removed < REMOVED_AT_A_TIME && gone.length > 0 && Date.now() < deadline) {
       const id = gone.pop()!;
-      remove(id);
+      removeEntity(id);
       left.delete(id);
       removed += 1;
     }
-    if (removed === 0) {
-      return { success: true, message: `Crawled ${crawl.seen} projects, removed ${crawl.removed} so far: the time for this run is used up` };
-    }
+    if (removed === 0) return timeUp();
     known.write(left);
     crawl.removed += removed;
     saveCrawl(crawl);
   }
+  if (!removeOtherReadmes(withReadme.read(), deadline)) return timeUp();
   known.write(met);
   const finished: Finished = {
     source: crawl.source, startedAt: crawl.startedAt, finishedAt: new Date().toISOString(),
@@ -204,8 +240,14 @@ function removeGone(crawl: Crawl, deadline: number): SyncResult {
   return { success: true, message: `Crawled ${crawl.seen} projects, removed ${crawl.removed}, skipped ${crawl.skipped.length}` };
 }
 
-/** Remove a project's entity. One that isn't there is fine. */
+/** Remove a project from the catalog and its README from search. */
 export function remove(project: number): void {
+  removeReadme(project);
+  removeEntity(project);
+}
+
+/** Remove a project's entity. One that isn't there is fine. */
+function removeEntity(project: number): void {
   try {
     ctx.entities.delete(entityId(project));
   } catch (e) {

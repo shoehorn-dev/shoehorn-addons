@@ -5,8 +5,8 @@
   "metadata": {
     "slug": "gitlab-crawler",
     "name": "GitLab Crawler",
-    "version": "0.2.0",
-    "description": "Puts the projects of a GitLab group in the catalog and keeps them up to date.",
+    "version": "0.4.0",
+    "description": "Puts the projects of a GitLab group in the catalog and their READMEs in search, and keeps them up to date.",
     "author": { "name": "Shoehorn" },
     "category": "integrations",
     "tier": "free",
@@ -20,7 +20,18 @@
         { "url": "https://gitlab.corp.internal/api/v4/*", "methods": ["GET"] },
         { "url": "https://gitlab.corp.internal/api/graphql", "methods": ["POST"] }
       ],
-      "shoehorn": ["entities:write", "entities:own"]
+      "shoehorn": ["entities:write", "entities:own", "docs:write"]
+    },
+    "reads": {
+      "open-merge-requests": {
+        "description": "Open merge requests in GitLab right now, the longest waiting first: title, author, draft, conflicts (null until GitLab has looked), dates and link. Up to 50, and whether there are more.",
+        "params": {
+          "project": { "description": "One project only: the number at the end of its Shoehorn id, 12 for gitlab-crawler:12. Leave it out for the whole group." }
+        }
+      },
+      "skipped-projects": {
+        "description": "Up to 100 GitLab projects the last crawl couldn't read or store, each with the reason, and the ones so far of a crawl that is still going on (crawling, null when none is). Ask it when a project is missing from the catalog or looks out of date."
+      }
     },
     "sync": { "schedule": "*/5 * * * *", "function": "sync" },
     "limits": { "httpPerMinute": 300, "routeSeconds": 15 },
